@@ -10,9 +10,9 @@ import daylily_ec.stage_samples as module
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_ROOT = ROOT / "examples" / "staging"
-REFERENCE_ROOT = "s3://lsmc-dayoa-references-usw2/genomic_data/"
-CONTROL_DATA_ROOT = "s3://lsmc-dayoa-control-data-usw2/genomic_data/"
-SEQUENCING_ROOT = "s3://lsmc-ssf-sequencing-data/basecalls/"
+REFERENCE_ROOT = "s3://example-reference/genomic_data/"
+CONTROL_DATA_ROOT = "s3://example-control/genomic_data/"
+SEQUENCING_ROOT = "s3://example-sequencing/basecalls/"
 
 EXAMPLES = {
     "ilmn_solo": {
@@ -179,7 +179,7 @@ def test_staging_example_manifests_parse_and_validate_sidecars(
 
     parsed = module.load_manifest_rows(
         _manifest_path(example_name),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
     )
@@ -257,7 +257,7 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
 
     report, rows = module.precheck_manifest(
         _manifest_path(example_name),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
     )
@@ -266,7 +266,7 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
     samples_rows, units_rows, created_files, run_ids = module.process_samples(
         _manifest_path(example_name),
         _stage_paths(),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
         rows=rows,

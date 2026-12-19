@@ -6,7 +6,7 @@ Wraps boto3 session creation and STS ``get-caller-identity`` into a single
 Region resolution precedence (matches Bash ``resolve_aws_profile``):
 1. Explicit ``--region-az`` CLI flag
 2. ``AWS_DEFAULT_REGION`` / ``AWS_REGION`` env vars
-3. Hardcoded fallback (``us-east-1``)
+3. Error — no implicit region
 
 Profile resolution precedence:
 1. Explicit ``--profile`` CLI flag
@@ -22,17 +22,9 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import boto3
-try:
-    from botocore.exceptions import BotoCoreError, ClientError
-except ImportError:  # pragma: no cover - compatibility for older botocore builds
-    from botocore.exceptions import ClientError
-
-    BotoCoreError = Exception  # type: ignore[misc,assignment]
+from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_REGION = "us-east-1"
-
 
 # ---------------------------------------------------------------------------
 # Region / AZ helpers
@@ -60,16 +52,22 @@ def parse_region_az(region_az: str) -> tuple[str, str]:
 def resolve_region(region_az: Optional[str] = None) -> str:
     """Return the AWS region string.
 
-    Precedence: *region_az* flag → ``AWS_DEFAULT_REGION`` → ``AWS_REGION`` → fallback.
+    Precedence: *region_az* flag → ``AWS_DEFAULT_REGION`` → ``AWS_REGION`` → raise.
+
+    A region is an execution identity, not a safe default.  Callers must
+    provide an explicit availability zone or set one of the AWS region
+    environment variables.
     """
     if region_az:
         region, _ = parse_region_az(region_az)
         return region
-    return (
-        os.environ.get("AWS_DEFAULT_REGION")
-        or os.environ.get("AWS_REGION")
-        or _DEFAULT_REGION
-    )
+    resolved = os.environ.get("AWS_DEFAULT_REGION") or os.environ.get("AWS_REGION")
+    if not resolved:
+        raise RuntimeError(
+            "AWS region is not set. Export AWS_DEFAULT_REGION or AWS_REGION, "
+            "or provide --region-az."
+        )
+    return resolved
 
 
 def resolve_profile(profile: Optional[str] = None) -> str:
@@ -152,6 +150,45 @@ class AWSContext:
             _session=session,
         )
 
+    @classmethod
+    def build_region(
+        cls,
+        region: str,
+        profile: Optional[str] = None,
+    ) -> "AWSContext":
+        """Construct an :class:`AWSContext` for a region-only service home."""
+        resolved_profile = resolve_profile(profile)
+        resolved_region = (region or "").strip()
+        if not resolved_region:
+            raise RuntimeError("AWS region is required.")
+
+        if resolved_profile == "default":
+            logger.warning("AWS_PROFILE is set to 'default'.")
+
+        session = boto3.Session(profile_name=resolved_profile, region_name=resolved_region)
+
+        try:
+            sts = session.client("sts")
+            identity = sts.get_caller_identity()
+        except (BotoCoreError, ClientError) as exc:
+            raise RuntimeError(
+                f"AWS credentials invalid or inaccessible in region {resolved_region}: {exc}"
+            ) from exc
+
+        account_id = identity["Account"]
+        caller_arn = identity["Arn"]
+        iam_username = _extract_username(caller_arn)
+
+        return cls(
+            profile=resolved_profile,
+            region=resolved_region,
+            region_az=resolved_region,
+            account_id=account_id,
+            caller_arn=caller_arn,
+            iam_username=iam_username,
+            _session=session,
+        )
+
     # -- session accessor -------------------------------------------------
 
     @property
@@ -165,6 +202,9 @@ class AWSContext:
 
     def client(self, service: str, **kwargs: Any) -> Any:
         """Create a boto3 client for *service*."""
+        if service == "ce":
+            from daylily_ec.aws.billing_read_guard import cost_explorer_client
+            return cost_explorer_client(self.session, account_id=self.account_id, **kwargs)
         return self.session.client(service, **kwargs)
 
 
@@ -177,9 +217,9 @@ def _extract_username(arn: str) -> str:
 
     Examples::
 
-        arn:aws:iam::123456789012:user/alice        → alice
-        arn:aws:sts::123456789012:assumed-role/r/s   → s
-        arn:aws:iam::123456789012:root               → root
+        arn:aws:iam::<account>:user/alice        → alice
+        arn:aws:sts::<account>:assumed-role/r/s   → s
+        arn:aws:iam::<account>:root               → root
     """
     # Split on '/' and take the last segment
     parts = arn.split("/")

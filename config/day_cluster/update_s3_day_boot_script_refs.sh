@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Define the public and active reference runtime-asset paths.
-REF_PATH="daylily2:daylily-dayoa-references-usw2/runtime_assets/cluster_boot_config/"
-ACTIVE_PATH="daylily-service-lsmc:lsmc-dayoa-references-usw2/runtime_assets/cluster_boot_config/"
+REF_PATH="${DAYLILY_REFERENCE_REMOTE:?Set DAYLILY_REFERENCE_REMOTE to the reference destination}"
+ACTIVE_PATH="${DAYLILY_ACTIVE_REMOTE:?Set DAYLILY_ACTIVE_REMOTE to the active destination}"
 
 # List of files to copy
 FILES=(

@@ -17,7 +17,7 @@ print_help() {
   echo "  -h    Display this help message"
   echo ""
   echo "Example:"
-  echo "  $0 -p my-project -a 300 -r us-west-2 -e user@example.com -t 25,50,75,100"
+  echo "  $0 -p my-project -a 300 -r us-west-2 -e operator@example.invalid -t 25,50,75,100"
 }
 
 validate_aws_profile() {
@@ -48,7 +48,7 @@ validate_aws_profile() {
 
 # Default values
 USERS=''  # Default USERS to an empty string
-EMAIL='none@specified.com'  # Default EMAIL to an empty string
+EMAIL=''
 
 # Parse command-line options
 while getopts "p:a:r:e:t:c:u:z:b:h" opt; do

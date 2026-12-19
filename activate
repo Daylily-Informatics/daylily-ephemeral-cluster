@@ -3,6 +3,11 @@
 # Source this file from bash or zsh to activate the checkout-managed DAY-EC
 # conda environment.
 
+if [ -f "$HOME/.config/daylily/headnode-configure.in-progress" ] && [ "${DAYLILY_EC_CONFIGURE_ACTIVE:-0}" != "1" ]; then
+  echo "Error: headnode configure maintenance is active; environment activation is disabled." >&2
+  return 1 2>/dev/null || exit 1
+fi
+
 __daylily_activate_is_sourced() {
   if [ -n "${ZSH_VERSION:-}" ]; then
     case "${ZSH_EVAL_CONTEXT:-}" in
@@ -108,6 +113,70 @@ __daylily_activate_refresh_command_cache() {
   rehash 2>/dev/null || true
 }
 
+__daylily_activate_enable_shell_completion() {
+  case "$-" in
+    *i*) ;;
+    *) return 0 ;;
+  esac
+
+  if ! command -v dyec >/dev/null 2>&1; then
+    echo "Error: DYEC is unavailable for shell-completion setup." >&2
+    return 1
+  fi
+
+  local completion_script
+  if [ -n "${BASH_VERSION:-}" ]; then
+    completion_script="$(_DYEC_COMPLETE=source_bash dyec)" || {
+      echo "Error: DYEC Bash completion generation failed." >&2
+      return 1
+    }
+  elif [ -n "${ZSH_VERSION:-}" ]; then
+    if ! command -v compdef >/dev/null 2>&1; then
+      autoload -Uz compinit || {
+        echo "Error: unable to load Zsh completion support." >&2
+        return 1
+      }
+      compinit || {
+        echo "Error: unable to initialize Zsh completion support." >&2
+        return 1
+      }
+    fi
+    completion_script="$(_DYEC_COMPLETE=source_zsh dyec)" || {
+      echo "Error: DYEC Zsh completion generation failed." >&2
+      return 1
+    }
+  else
+    return 0
+  fi
+
+  if [ -z "${completion_script}" ]; then
+    echo "Error: DYEC generated an empty shell-completion script." >&2
+    return 1
+  fi
+  eval "${completion_script}"
+}
+
+__daylily_activate_ensure_env_bin_first() {
+  if [ -z "${CONDA_PREFIX:-}" ] || [ ! -d "${CONDA_PREFIX}/bin" ]; then
+    echo "Error: conda did not expose a usable DAY-EC bin directory." >&2
+    return 1
+  fi
+
+  case ":${PATH}:" in
+    :"${CONDA_PREFIX}/bin":*) ;;
+    *) PATH="${CONDA_PREFIX}/bin:${PATH}" ;;
+  esac
+  export PATH
+}
+
+__daylily_activate_ensure_repo_pythonpath_first() {
+  case ":${PYTHONPATH:-}:" in
+    :"${DAYLILY_EC_REPO_ROOT}":*) ;;
+    *) PYTHONPATH="${DAYLILY_EC_REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" ;;
+  esac
+  export PYTHONPATH
+}
+
 __daylily_activate_dayec_exists() {
   conda env list 2>/dev/null | awk '{print $1}' | grep -qx 'DAY-EC'
 }
@@ -116,6 +185,7 @@ __daylily_activate_repo_root="$(
   cd "$(dirname "$(__daylily_activate_script_path)")" && pwd
 )"
 export DAYLILY_EC_REPO_ROOT="${__daylily_activate_repo_root}"
+export DAYLILY_EC_RESOURCES_DIR="${DAYLILY_EC_REPO_ROOT}/daylily_ec/resources/payload"
 export DAYLILY_EC_ACTIVE="1"
 
 __daylily_activate_load_conda || {
@@ -140,6 +210,8 @@ conda activate DAY-EC || {
   echo "Error: failed to activate the DAY-EC conda environment." >&2
   return 1
 }
+__daylily_activate_ensure_env_bin_first || return 1
+__daylily_activate_ensure_repo_pythonpath_first || return 1
 __daylily_activate_refresh_command_cache
 
 if [ "${__daylily_activate_created_dayec}" = "1" ]; then
@@ -152,6 +224,8 @@ if [ "${__daylily_activate_created_dayec}" = "1" ]; then
   echo "Installed daylily-ephemeral-cluster into DAY-EC from ${DAYLILY_EC_REPO_ROOT}." >&2
 fi
 
+__daylily_activate_enable_shell_completion || return 1
+
 unset __daylily_activate_created_dayec
 unset __daylily_activate_env_yaml
 unset __daylily_activate_repo_root
@@ -161,6 +235,10 @@ unset -f __daylily_activate_conda_is_function
 unset -f __daylily_activate_conda_exe
 unset -f __daylily_activate_load_conda
 unset -f __daylily_activate_refresh_command_cache
+unset -f __daylily_activate_configure_conda_noninteractive
+unset -f __daylily_activate_enable_shell_completion
+unset -f __daylily_activate_ensure_env_bin_first
+unset -f __daylily_activate_ensure_repo_pythonpath_first
 unset -f __daylily_activate_dayec_exists
 
 echo "DAY-EC activated."

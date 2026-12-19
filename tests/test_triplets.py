@@ -21,17 +21,18 @@ from daylily_ec.config.models import (
     Triplet,
 )
 from daylily_ec.config.triplets import (
+    DERIVED_MAX_COUNT_KEYS,
     ensure_required_keys,
     get_effective_default,
     has_effective_set_value,
     is_auto_select_disabled,
     load_config,
+    resolve_derived_max_count,
     resolve_value,
     should_auto_apply,
     write_config,
     write_next_run_template,
 )
-
 
 # ── Triplet parsing (AC-5) ──────────────────────────────────────────────
 
@@ -260,7 +261,11 @@ class TestEnsureRequiredKeys:
             assert key in cfg.ephemeral_cluster.config
             t = cfg.ephemeral_cluster.config[key]
             assert t.action == "PROMPTUSER"
-            assert t.default_value == ""
+            assert t.default_value == (
+                "s3://example-sequencing/basecalls/"
+                if key == "sequencing_data_s3_uri"
+                else ""
+            )
             assert t.set_value == ""
 
     def test_no_change_when_all_present(self):
@@ -291,16 +296,14 @@ class TestLoadConfig:
 
     def test_load_from_yaml(self, tmp_path):
         p = tmp_path / "test.yaml"
-        p.write_text(
-            textwrap.dedent("""\
+        p.write_text(textwrap.dedent("""\
             ephemeral_cluster:
               config:
                 reference_s3_uri: [USESETVALUE, "", "my-bucket"]
                 cluster_name: PROMPTUSER
               template_defaults:
                 fsx_fs_size: "7200"
-        """)
-        )
+        """))
         cfg = load_config(p)
         assert cfg.ephemeral_cluster.config["reference_s3_uri"].set_value == "my-bucket"
         assert cfg.ephemeral_cluster.config["cluster_name"].action == "PROMPTUSER"
@@ -317,19 +320,95 @@ class TestLoadConfig:
             / "config"
             / "daylily_ephemeral_cluster_template.yaml"
         )
-        if not tpl.exists():
-            pytest.skip("template file not found")
+        assert tpl.exists(), f"required template file not found: {tpl}"
         cfg = load_config(tpl)
         ec = cfg.ephemeral_cluster
-        assert len(ec.config) == 33
+        assert set(ec.config) == set(REQUIRED_CONFIG_KEYS)
         assert "ssh_key_name" not in ec.config
         assert ec.config["export_destination_s3_uri"].action == "PROMPTUSER"
-        assert ec.config["slurm_accounting_enabled"].default_value == "false"
-        assert ec.config["slurm_accounting_database_name"].default_value == "dayec_slurm_acct"
+        assert not any(key.startswith("slurm_accounting_") for key in ec.config)
+        assert not any(key.startswith("slurm_accounting_") for key in ec.template_defaults)
         assert ec.config["budget_amount"].default_value == "200"
         assert ec.config["allowed_budget_users"].default_value == "ubuntu"
         assert ec.config["global_allowed_budget_users"].default_value == "ubuntu"
-        assert ec.template_defaults["fsx_fs_size"] == "7200"
+        assert ec.config["pcluster_backport_manifest"].default_value == ""
+        assert ec.config["dragen_license_secret_arn"].default_value == ""
+        assert ec.config["dragen_license_policy_arn"].default_value == ""
+        assert ec.config["fsx_deployment_type"].action == "PROMPTUSER"
+        assert ec.config["fsx_deployment_type"].default_value == "PERSISTENT_2"
+        assert ec.config["fsx_deployment_type"].set_value == ""
+        assert ec.config["fsx_fs_size"].action == "PROMPTUSER"
+        assert ec.config["fsx_fs_size"].default_value == "4800"
+        assert ec.config["fsx_fs_size"].set_value == ""
+        assert ec.config["fsx_throughput_mbps_per_tib"].action == "PROMPTUSER"
+        assert ec.config["fsx_throughput_mbps_per_tib"].default_value == "1000"
+        assert ec.config["fsx_throughput_mbps_per_tib"].set_value == ""
+        assert ec.config["fsx_lustre_version"].set_value == "2.15"
+        assert ec.config["fsx_metadata_mode"].set_value == "UNSPECIFIED"
+        assert ec.config["fsx_encryption_mode"].set_value == "AWS_MANAGED_FSX"
+        assert ec.config["fsx_owner"].set_value == "PARALLELCLUSTER"
+        assert ec.config["fsx_lifecycle"].set_value == "CLUSTER_BOUND"
+        assert ec.config["sweep_protection_tag"].set_value == "dyec-preserve=true"
+        assert ec.template_defaults["fsx_fs_size"] == "4800"
+        assert ec.config["max_count_384I"].default_value == "1"
+        assert set(ec.config).isdisjoint(DERIVED_MAX_COUNT_KEYS)
+        assert set(ec.template_defaults).isdisjoint(DERIVED_MAX_COUNT_KEYS)
+
+    @pytest.mark.parametrize(
+        "relative_path",
+        [
+            "config/daylily_ephemeral_cluster_template.yaml",
+            "daylily_ec/resources/payload/config/daylily_ephemeral_cluster_template.yaml",
+        ],
+    )
+    def test_create_templates_exclude_legacy_slurm_accounting_fields(self, relative_path):
+        cfg = load_config(Path(__file__).resolve().parent.parent / relative_path)
+        ec = cfg.ephemeral_cluster
+
+        assert not any(key.startswith("slurm_accounting_") for key in ec.config)
+        assert not any(key.startswith("slurm_accounting_") for key in ec.template_defaults)
+
+
+class TestDerivedMaxCount:
+    def test_inherits_parent_when_subtype_has_no_set_value(self):
+        cfg = ConfigFile.model_validate(
+            {
+                "ephemeral_cluster": {
+                    "config": {
+                        "max_count_128I_C": ["USESETVALUE", "1", ""],
+                    }
+                }
+            }
+        )
+
+        assert resolve_derived_max_count(cfg, "max_count_128I_C", 16) == "16"
+
+    def test_stale_explicit_subtype_value_cannot_override_parent(self):
+        cfg = ConfigFile.model_validate(
+            {
+                "ephemeral_cluster": {
+                    "config": {
+                        "max_count_128I_C": ["USESETVALUE", "1", "7"],
+                    }
+                }
+            }
+        )
+
+        assert resolve_derived_max_count(cfg, "max_count_128I_C", 16) == "16"
+
+    def test_unknown_derived_key_fails(self):
+        cfg = ConfigFile.model_validate(
+            {
+                "ephemeral_cluster": {
+                    "config": {
+                        "max_count_NOT_A_TEMPLATE_SUBTYPE": ["USESETVALUE", "1", "7"],
+                    }
+                }
+            }
+        )
+
+        with pytest.raises(ValueError):
+            resolve_derived_max_count(cfg, "max_count_NOT_A_TEMPLATE_SUBTYPE", 16)
 
 
 # ── write_config ─────────────────────────────────────────────────────
@@ -417,3 +496,80 @@ class TestWriteNextRunTemplate:
         write_next_run_template(cfg, {"k": "v"}, dest)
         loaded = load_config(dest)
         assert loaded.ephemeral_cluster.template_defaults["fsx_fs_size"] == "7200"
+
+    def test_drops_legacy_create_accounting_fields(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("DAY_DISABLE_AUTO_SELECT", raising=False)
+        accounting_keys = {
+            "slurm_accounting_enabled",
+            "slurm_accounting_create_db",
+            "slurm_accounting_stack_name",
+            "slurm_accounting_database_name",
+            "slurm_accounting_db_username",
+            "slurm_accounting_instance_type",
+        }
+        cfg = ConfigFile(
+            ephemeral_cluster={
+                "config": {
+                    "cluster_name": ["USESETVALUE", "", "cluster-a"],
+                    **{
+                        key: ["USESETVALUE", "legacy-default", "legacy-value"]
+                        for key in accounting_keys
+                    },
+                },
+                "template_defaults": {
+                    "fsx_fs_size": "4800",
+                    **{key: "legacy-value" for key in accounting_keys},
+                },
+            }
+        )
+
+        dest = tmp_path / "next.yaml"
+        write_next_run_template(
+            cfg,
+            {
+                "cluster_name": "cluster-b",
+                **{key: "new-value" for key in accounting_keys},
+            },
+            dest,
+        )
+
+        loaded = load_config(dest)
+        assert set(loaded.ephemeral_cluster.config).isdisjoint(accounting_keys)
+        assert set(loaded.ephemeral_cluster.template_defaults).isdisjoint(accounting_keys)
+        assert loaded.ephemeral_cluster.config["cluster_name"].set_value == "cluster-b"
+        assert loaded.ephemeral_cluster.template_defaults["fsx_fs_size"] == "4800"
+
+    def test_drops_private_derived_max_count_overrides(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("DAY_DISABLE_AUTO_SELECT", raising=False)
+        cfg = ConfigFile(
+            ephemeral_cluster={
+                "config": {
+                    "max_count_128I": ["USESETVALUE", "1", "16"],
+                    "max_count_128I_C": ["USESETVALUE", "1", "1"],
+                    "max_count_128I_M": ["USESETVALUE", "1", "1"],
+                },
+                "template_defaults": {
+                    "max_count_128I": "1",
+                    "max_count_128I_C": "1",
+                    "max_count_128I_M": "1",
+                },
+            }
+        )
+
+        dest = tmp_path / "next.yaml"
+        write_next_run_template(
+            cfg,
+            {
+                "max_count_128I": "16",
+                "max_count_128I_C": "16",
+                "max_count_128I_M": "16",
+            },
+            dest,
+        )
+
+        loaded = load_config(dest)
+        assert loaded.ephemeral_cluster.config["max_count_128I"].set_value == "16"
+        assert "max_count_128I_C" not in loaded.ephemeral_cluster.config
+        assert "max_count_128I_M" not in loaded.ephemeral_cluster.config
+        assert "max_count_128I_C" not in loaded.ephemeral_cluster.template_defaults
+        assert "max_count_128I_M" not in loaded.ephemeral_cluster.template_defaults

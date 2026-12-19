@@ -81,14 +81,14 @@ def test_build_stage_paths_uses_stage_s3_uri_as_exact_s3_root(
 
     stage = module.build_stage_paths(
         "/fsx/staging/staged_external_sequencing_data",
-        "s3://lsmc-ssf-sequencing-data/staged_external_data",
+        "s3://example-sequencing/staged_external_data",
     )
 
     assert stage.remote_fsx_stage == (
         "/fsx/staging/staged_external_sequencing_data/remote_stage_20260526T174001Z_cccccccc"
     )
     assert stage.remote_s3_stage == (
-        "s3://lsmc-ssf-sequencing-data/staged_external_data/remote_stage_20260526T174001Z_cccccccc"
+        "s3://example-sequencing/staged_external_data/remote_stage_20260526T174001Z_cccccccc"
     )
 
 
@@ -372,7 +372,7 @@ def test_create_staged_prefix_mount_uses_runtime_staging_dra(
         _stage_paths(),
         cluster_name="cluster-a",
         fsx_file_system_id=None,
-        profile="lsmc",
+        profile="daylily",
         region="us-west-2",
         timeout_seconds=120,
     )
@@ -1369,16 +1369,16 @@ def test_process_samples_mounted_readonly_preserves_cram_paths_without_copying(
 
 def _ont_prefix() -> str:
     return (
-        "s3://lsmc-ssf-sequencing-data/basecalls/lsmc/ssf-hq/pca100/2026/"
-        "20260424_ONT_100ul/FC1/20260424_2252_1F_PBK85691_9b079e46/"
+        "s3://example-sequencing/basecalls/daylily/test-site/test-site/2026/"
+        "EXAMPLE_RUN/FC1/EXAMPLE_RUN/"
         "fastq_pass/barcode03/"
     )
 
 
 def _ont_run_root() -> str:
     return (
-        "s3://lsmc-ssf-sequencing-data/basecalls/lsmc/ssf-hq/pca100/2026/"
-        "20260424_ONT_100ul/FC1/20260424_2252_1F_PBK85691_9b079e46/"
+        "s3://example-sequencing/basecalls/daylily/test-site/test-site/2026/"
+        "EXAMPLE_RUN/FC1/EXAMPLE_RUN/"
     )
 
 
@@ -1438,7 +1438,7 @@ def test_process_samples_emits_ont_fastq_prefix_rows(
                 [
                     "manifest.run_id",
                     "HG003",
-                    "pca100",
+                    "test-site",
                     "blood",
                     "SQK-LSK114",
                     "ONT",
@@ -1503,7 +1503,7 @@ def test_process_samples_emits_ont_fastq_prefix_rows(
     assert concatenated == [[obj.uri for obj in _valid_ont_objects(prefix)]]
     assert created_files == [
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/"
-        "20260424-ONT-100ul_HG003-PROMETHION-SQK-LSK114-blood-pca100_PBK85691_barcode03_0/"
+        "20260424-ONT-100ul_HG003-PROMETHION-SQK-LSK114-blood-test-site_PBK85691_barcode03_0/"
         "20260424-ONT-100ul-PBK85691-barcode03-R1.fastq.gz"
     ]
     units_row = units_rows[0]

@@ -1,111 +1,32 @@
-# Testing And Debugging
+# Isolate a DYEC issue for maintainers
 
-This repo has four validation layers:
+Start with the smallest reproducible description of the observed failure.
+A local packaging problem, a rejected request and a remote workflow failure
+have different owners.
 
-1. local environment checks
-2. unit and contract tests
-3. static sweeps for stale docs/config
-4. optional AWS-backed end-to-end validation
+| Symptom | Relevant context |
+| --- | --- |
+| CLI resolves to the wrong version | Selected Python environment, installation method and source revision |
+| Catalog entry unavailable | Installed DYEC version, selected catalog build and command ID |
+| Preparation or rendering rejected | Input schema, intended argument names and the reported field error |
+| Provisioning failed | Failing stage and native outcome, with identifying details removed |
+| Launch interrupted | Existing session state and whether the controller recorded an attempt |
+| Job failed | Controller, workflow and engine exit fields plus a minimal redacted error |
+| Storage operation pending | Type of binding, operation requested and current native lifecycle |
 
-## Activate
+For an active run use [the operations guide](operations.md) and
+[controller troubleshooting](monitoring_and_troubleshooting.md). A status
+timeout does not justify a competing launch.
 
-```bash
-source ./activate
-dyec --json version
-dyec runtime status
-aws --version
-pcluster version
-session-manager-plugin
-```
+## Keep a reproducer local when possible
 
-If the active editable install is stale, refresh it:
+Use a synthetic configuration for a parsing or rendering issue. For a
+packaging change, describe the selected checkout or package. For a CLI
+change, cover the intended public command and the expected failure behavior
+in the relevant test source. Separate offline examples from operations that
+contact live services or create billable resources.
 
-```bash
-python -m pip install -e .
-```
-
-## Focused Tests
-
-For the DRA docs and DayOA pin cutover:
-
-```bash
-python -m pytest \
-  tests/test_repository_catalog.py \
-  tests/test_cli_registry_v2.py \
-  tests/test_packaged_defaults.py \
-  tests/test_run_mounts.py \
-  tests/test_export.py \
-  tests/test_environment_contract.py \
-  -q
-```
-
-Other useful focused runs:
-
-```bash
-python -m pytest tests/test_ssm.py -q
-python -m pytest tests/test_script_entrypoints.py -q
-python -m pytest tests/test_ssm_e2e_runner.py -q
-python -m pytest tests/test_stage_samples_from_local_to_headnode.py -q
-```
-
-## Catalog Checks
-
-The source and packaged catalogs must match:
-
-```bash
-cmp -s config/daylily_pipeline_command_catalog.yaml daylily_ec/resources/payload/config/daylily_pipeline_command_catalog.yaml
-```
-
-The current DayOA pin should be `2.0.44` everywhere in the catalog:
-
-```bash
-rg -n "2\\.0\\.29|0\\.7\\.758|\\b1\\.0\\.[0-9]\\b" \
-  config/daylily_pipeline_command_catalog.yaml \
-  daylily_ec/resources/payload/config/daylily_pipeline_command_catalog.yaml \
-  tests
-```
-
-That command should return no stale runtime pin hits after the cutover.
-
-## Docs Sweeps
-
-Active docs should not carry retired export/template options or stale run-mount flags. Use the stale-term sweep recorded in the execution ledger, and keep any old evidence in `docs/archive/**` or historical ledgers rather than active operator docs.
-
-## AWS-Backed E2E Runner
-
-The E2E runner exercises the supported lifecycle through the CLI:
-
-```bash
-python -m daylily_ec.ssh_to_ssm_e2e_runner --help
-```
-
-Reuse an existing cluster:
-
-```bash
-AWS_PROFILE="$AWS_PROFILE" python -m daylily_ec.ssh_to_ssm_e2e_runner \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster-name "$CLUSTER_NAME" \
-  --reuse-existing-cluster \
-  --reference-s3-uri "$REF_S3_URI" \
-  --control-data-s3-uri "$CONTROL_DATA_S3_URI" \
-  --stage-s3-uri "$STAGE_S3_URI" \
-  --analysis-samples "$ANALYSIS_SAMPLES" \
-  --workflow-live \
-  --output-json "$PWD/tmp-e2e-results/$CLUSTER_NAME.json"
-```
-
-Cluster deletion from the runner requires explicit delete flags.
-
-## Failure Triage
-
-Use this order:
-
-1. `source ./activate`
-2. `dyec runtime status`
-3. `dyec preflight --debug ...`
-4. `dyec cluster list ...`
-5. `dyec headnode connect ...`
-6. `dyec --json mounts list ...`
-7. `dyec --json workflow status ...`
-8. inspect `fsx_export.yaml`
+An issue report can include a minimal synthetic input and command with
+placeholder values. Omit production state files, account identities,
+signed links, secret values, real sample information and raw run logs.
+See [contributing](../CONTRIBUTING.md).

@@ -23,7 +23,7 @@ from daylily_ec.aws.budgets import (
     update_tags_file,
 )
 
-DEFAULT_CONTACT_EMAIL = "john@daylilyinformatics.com"
+DEFAULT_CONTACT_EMAIL = ""
 CFNCONFIG_PATH = Path("/etc/parallelcluster/cfnconfig")
 CLUSTER_CONFIG_PATH = Path("/opt/parallelcluster/shared/cluster-config.yaml")
 BUDGET_TAGS_PATH = Path(
@@ -46,7 +46,9 @@ class BudgetSummary:
 class HeadnodeState:
     region: str = ""
     project: str = ""
+    cost_center: str = ""
     skip_project_check: bool = False
+    sequencing_data_s3_uri: str = ""
     reference_s3_uri: str = ""
     day_contact_email: str = DEFAULT_CONTACT_EMAIL
     aws_profile: str = ""
@@ -165,7 +167,7 @@ def _resolve_project(
 ) -> str:
     resolved = project or cluster_project
     if not resolved:
-        warnings.append("Unable to detect a project from the headnode cluster config.")
+        warnings.append("Unable to detect a cluster budget from the headnode cluster config.")
         return ""
     if skip_project_check or not valid_projects:
         return resolved
@@ -176,10 +178,11 @@ def _resolve_project(
         project_name for project_name, users in valid_projects.items() if user_name in users
     )
     warnings.append(
-        f"Project '{resolved}' is not valid for user '{user_name}'. Proceeding without fallback."
+        f"Cluster budget '{resolved}' is not valid for user '{user_name}'. "
+        "The detected cluster budget is retained for inspection only."
     )
     if allowed:
-        warnings.append(f"Valid projects for '{user_name}': {', '.join(allowed)}")
+        warnings.append(f"Valid cluster budgets for '{user_name}': {', '.join(allowed)}")
     return resolved
 
 
@@ -205,7 +208,7 @@ def collect_headnode_state(
 
     cluster_project = _read_cluster_project(cluster_config_path)
     if not cluster_project:
-        warnings.append(f"Cluster project tag not found at {cluster_config_path}.")
+        warnings.append(f"Cluster-budget tag not found at {cluster_config_path}.")
 
     reference_s3_uri = _read_reference_s3_uri(cluster_config_path)
     if not reference_s3_uri:
@@ -226,7 +229,20 @@ def collect_headnode_state(
     )
 
     resolved_profile = profile or os.environ.get("AWS_PROFILE", "")
+    sequencing_uri = ""
+    if cluster_config_path.is_file():
+        import yaml
+        configuration = yaml.safe_load(_read_text(cluster_config_path)) or {}
+        sources = [a.get("DataRepositoryPath", "") for storage in configuration.get("SharedStorage", [])
+                   for a in (storage.get("FsxLustreSettings") or {}).get("DataRepositoryAssociations", [])
+                   if a.get("FileSystemPath") == "/sequencing_run_data/"]
+        if sources:
+            if len(sources) != 1:
+                raise ValueError("Multiple sequencing startup bindings in cluster configuration")
+            from daylily_ec.sequencing_data import normalize_sequencing_uri
+            sequencing_uri = normalize_sequencing_uri(sources[0])
     state = HeadnodeState(
+        sequencing_data_s3_uri=sequencing_uri,
         region=region,
         project=resolved_project,
         skip_project_check=skip_project_check,
@@ -264,25 +280,36 @@ def collect_headnode_state(
 
 
 def build_shell_code(state: HeadnodeState) -> str:
+    from daylily_ec.cost_context import resolve_cost_context
+
     repo_root = os.environ.get("DAYLILY_EC_REPO_ROOT", "")
     lines = []
     if repo_root:
         lines.append(f"export DAYLILY_EC_REPO_ROOT={shlex.quote(repo_root)}")
 
+    cost_context = resolve_cost_context(
+        cluster=state.project,
+        cluster_budget_name=state.project,
+        cost_center=state.cost_center or None,
+    )
     lines.extend(
         [
             f'export DAY_CONTACT_EMAIL="${{DAY_CONTACT_EMAIL:-{DEFAULT_CONTACT_EMAIL}}}"',
-            f"export DAY_PROJECT={shlex.quote(state.project)}",
+            f"export DYEC_CLUSTER_BUDGET_NAME={shlex.quote(cost_context.cluster_budget)}",
+            f"export DYEC_COST_CENTER_NAME={shlex.quote(cost_context.cost_center)}",
+            f"export DYEC_COST_CONTEXT_SHA256={shlex.quote(cost_context.context_sha256)}",
+            "unset PROJECT DAY_PROJECT DAYLILY_COST_CENTER TOTAL_BUDGET USED_BUDGET PERCENT_USED",
             f"export DAY_AWS_REGION={shlex.quote(state.region)}",
-            'export APPTAINER_HOME="${APPTAINER_HOME:-/fsx/tmp/apptainer_home/$USER}"',
+            'export APPTAINER_HOME="${APPTAINER_HOME:-/fsx/tmp/apptainer_home/${USER:-$(id -un)}}"',
             'export DAYLILY_APPTAINER_CACHE="${DAYLILY_APPTAINER_CACHE:-/fsx/resources/environments/apptainer}"',
-            'export DAYLILY_CONTAINER_CACHE="${DAYLILY_CONTAINER_CACHE:-/fsx/resources/environments/containers/$USER/$(hostname)}"',
+            'export DAYLILY_CONTAINER_CACHE="${DAYLILY_CONTAINER_CACHE:-/fsx/resources/environments/containers/${USER:-$(id -un)}/$(hostname)}"',
             'export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-$DAYLILY_APPTAINER_CACHE}"',
             'export SINGULARITY_CACHEDIR="${SINGULARITY_CACHEDIR:-$APPTAINER_CACHEDIR}"',
             'export DAY_BIOME="AWSPC"',
             'export DAY_ROOT="${PWD}"',
-            'export ORIG_PATH="${ORIG_PATH:-$PATH}"',
-            'export ORIG_PS1="${ORIG_PS1:-$PS1}"',
+            'export ORIG_PATH="${ORIG_PATH:-${PATH:-}}"',
+            'export ORIG_PS1="${ORIG_PS1:-${PS1:-}}"',
+            f"sequencing_data_s3_uri={shlex.quote(state.sequencing_data_s3_uri)}",
             f"reference_s3_uri={shlex.quote(state.reference_s3_uri)}",
             'if [ -n "${DAYLILY_EC_REPO_ROOT:-}" ]; then',
             '    alias dy-b="${DAYLILY_EC_REPO_ROOT}/bin/init_dayec"',
@@ -310,12 +337,12 @@ def _shell_emit_fatal_errors(state: HeadnodeState) -> list[str]:
     if not state.region:
         errors.append("Headnode region is required before shell context can be emitted.")
     if not state.project:
-        errors.append("Headnode project is required before shell context can be emitted.")
+        errors.append("Headnode cluster budget is required before shell context can be emitted.")
     if not state.reference_s3_uri:
         errors.append("Reference S3 URI is required before shell context can be emitted.")
     if not state.skip_project_check and not state.valid_projects:
         errors.append(
-            "Budget tag project membership is required before shell context can be emitted."
+            "Budget-tag cluster-budget membership is required before shell context can be emitted."
         )
     return errors
 
@@ -374,7 +401,6 @@ def _create_missing_budgets(
             account_id,
             GLOBAL_BUDGET_NAME,
             global_amount,
-            GLOBAL_BUDGET_NAME,
             cluster_name,
         )
         create_notifications(
@@ -400,44 +426,49 @@ def _create_missing_budgets(
     create_budget(
         budgets_client,
         account_id,
-        project_name,
+        cluster_name,
         budget_amount,
-        project_name,
         cluster_name,
     )
     create_notifications(
         budgets_client,
         account_id,
-        project_name,
+        cluster_name,
         CLUSTER_THRESHOLDS,
         budget_email,
     )
     update_tags_file(
         s3_client,
         bucket_name,
-        project_name,
+        cluster_name,
         allowed_users.replace(" ", ""),
         state.region,
     )
 
     refreshed = budgets_client.describe_budgets(AccountId=account_id)
     for budget in refreshed.get("Budgets", []):
-        if budget.get("BudgetName") == project_name:
+        if budget.get("BudgetName") == cluster_name:
             return _build_budget_summary(budget)
-    return BudgetSummary(name=project_name, exists=True)
+    return BudgetSummary(name=cluster_name, exists=True)
 
 
 def _print_state(state: HeadnodeState) -> None:
     if state.project:
-        print(f"Project: {state.project}")
+        print(f"Cluster budget: {state.project}")
+        print(f"Cost center: {state.cost_center or f'{state.project}-ccenter'}")
     if state.region:
         print(f"Region: {state.region}")
     if state.aws_profile:
         print(f"AWS Profile: {state.aws_profile}")
     if state.reference_s3_uri:
         print(f"Reference bucket: {state.reference_s3_uri}")
+    if state.sequencing_data_s3_uri:
+        print(f"Sequencing inputs: {state.sequencing_data_s3_uri} -> /fsx/sequencing_run_data/ (read-only)")
     if state.valid_projects and not state.skip_project_check:
-        print(f"Valid projects for {getpass.getuser()}: {', '.join(state.valid_projects)}")
+        print(
+            f"Valid cluster budgets for {getpass.getuser()}: "
+            f"{', '.join(state.valid_projects)}"
+        )
     if state.budget_summary:
         if state.budget_summary.exists:
             print(
@@ -453,23 +484,47 @@ def _print_state(state: HeadnodeState) -> None:
 
 def run_headnode_init(
     *,
+    cluster_budget_name: Optional[str] = None,
     project: Optional[str] = None,
+    cost_center: Optional[str] = None,
     profile: Optional[str] = None,
-    skip_project_check: bool = False,
+    skip_cluster_budget_check: bool = False,
     non_interactive: bool = False,
     emit_shell: bool = False,
     cfnconfig_path: Path = CFNCONFIG_PATH,
     cluster_config_path: Path = CLUSTER_CONFIG_PATH,
     budget_tags_path: Path = BUDGET_TAGS_PATH,
 ) -> int:
+    if cluster_budget_name and project and cluster_budget_name != project:
+        _warn(
+            "Error: --cluster-budget-name and deprecated --project disagree; "
+            "provide one exact cluster budget identity."
+        )
+        return 2
+    if project:
+        _warn("Warning: --project is deprecated; use --cluster-budget-name.")
     state = collect_headnode_state(
-        project=project,
+        project=cluster_budget_name or project,
         profile=profile,
-        skip_project_check=skip_project_check,
+        skip_project_check=skip_cluster_budget_check,
         cfnconfig_path=cfnconfig_path,
         cluster_config_path=cluster_config_path,
         budget_tags_path=budget_tags_path,
     )
+    if state.project:
+        from daylily_ec.aws.cost_centers import CostCenterError
+        from daylily_ec.cost_context import resolve_cost_context
+
+        try:
+            context = resolve_cost_context(
+                cluster=state.project,
+                cluster_budget_name=state.project,
+                cost_center=cost_center,
+            )
+        except (CostCenterError, ValueError) as exc:
+            _warn(f"Error: {exc}")
+            return 2
+        state.cost_center = context.cost_center
 
     if emit_shell and non_interactive:
         for warning in state.warnings:
@@ -488,7 +543,7 @@ def run_headnode_init(
 
     if (
         not non_interactive
-        and not skip_project_check
+        and not skip_cluster_budget_check
         and state.project
         and state.budget_summary is not None
         and not state.budget_summary.exists
@@ -526,7 +581,7 @@ def run_headnode_init(
         sys.stdout.write(build_shell_code(state))
         return 0
 
-    print('To apply shell context, run: eval "$(daylily-ec headnode init --emit-shell)"')
+    print('To apply shell context, run: eval "$(dyec headnode init --emit-shell)"')
     return 0
 
 

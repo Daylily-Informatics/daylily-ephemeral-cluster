@@ -26,23 +26,15 @@ require_cmd() {
 }
 
 resolve_daylily_res_dir() {
-  if [[ -n "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
-    echo "${DAYLILY_EC_RESOURCES_DIR}"
-    return 0
+  if [[ -z "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
+    echo "Error: DAYLILY_EC_RESOURCES_DIR is required. Source ./activate first." >&2
+    return 1
   fi
-  if command -v daylily-ec >/dev/null 2>&1; then
-    daylily-ec resources-dir
-    return 0
+  if [[ ! -d "${DAYLILY_EC_RESOURCES_DIR}" ]]; then
+    echo "Error: DAYLILY_EC_RESOURCES_DIR is not a directory: ${DAYLILY_EC_RESOURCES_DIR}" >&2
+    return 1
   fi
-  local script_dir repo_root
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  repo_root="$(cd "${script_dir}/.." && pwd)"
-  if [[ -d "${repo_root}/config" ]]; then
-    echo "${repo_root}"
-    return 0
-  fi
-  echo "Error: could not resolve Daylily resources dir. Set DAYLILY_EC_RESOURCES_DIR or install daylily-ephemeral-cluster." >&2
-  return 1
+  echo "${DAYLILY_EC_RESOURCES_DIR}"
 }
 
 aws_profile="${AWS_PROFILE:-}"

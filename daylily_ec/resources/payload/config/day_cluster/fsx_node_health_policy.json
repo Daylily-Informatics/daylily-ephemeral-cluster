@@ -1,0 +1,13 @@
+{
+  "schema": "dyec.fsx.node_health.v1",
+  "mode": "observe",
+  "recovery_authorization": "",
+  "sample_seconds": 300,
+  "confirm_seconds": 600,
+  "grace_seconds": 600,
+  "cooldown_seconds": 300,
+  "stale_seconds": 420,
+  "shared_grace_seconds": 900,
+  "shared_stop_after_seconds": 1800,
+  "canary_timeout_seconds": 1200
+}

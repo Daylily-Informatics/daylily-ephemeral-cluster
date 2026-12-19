@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 # ── constants ────────────────────────────────────────────────────────
 
@@ -30,6 +30,10 @@ ALL_SUBSTITUTION_KEYS: FrozenSet[str] = frozenset(
         "REGSUB_S3_CONTROL_DATA_BUCKET",
         "REGSUB_S3_STAGE_BUCKET",
         "REGSUB_S3_EXPORT_BUCKET",
+        "REGSUB_S3_SEQUENCING_URI",
+        "REGSUB_ANALYSIS_RESULTS_FSX_PATH",
+        "REGSUB_ANALYSIS_RESULTS_S3_URI",
+        "REGSUB_ANALYSIS_RESULTS_IMPORT_POLICY",
         "REGSUB_S3_REFERENCE_URI",
         "REGSUB_S3_CONTROL_DATA_URI",
         "REGSUB_S3_STAGE_URI",
@@ -39,18 +43,43 @@ ALL_SUBSTITUTION_KEYS: FrozenSet[str] = frozenset(
         "REGSUB_USERNAME",
         "REGSUB_PROJECT",
         "REGSUB_DELETE_LOCAL_ROOT",
+        "REGSUB_DRAGEN_PCLUSTER_AMI",
+        "REGSUB_DRAGEN_LICENSE_POLICY_ARN",
+        "REGSUB_DRAGEN_LICENSE_SECRET_ARN",
+        "REGSUB_PCLUSTER_COOKBOOK_URI",
         "REGSUB_SAVE_FSX",
+        "REGSUB_IAM_CLUSTER_BLOCK",
         "REGSUB_ENFORCE_BUDGET",
+        "REGSUB_COST_CENTER_REGION",
+        "REGSUB_COST_CENTER_TABLE",
+        "REGSUB_COST_CENTER_USAGE_TABLE",
         "REGSUB_AWS_ACCOUNT_ID",
         "REGSUB_ALLOCATION_STRATEGY",
         "REGSUB_DAYLILY_GIT_DEETS",
         "REGSUB_MAX_COUNT_8I",
+        "REGSUB_MAX_COUNT_96I_NVME",
         "REGSUB_MAX_COUNT_128I",
         "REGSUB_MAX_COUNT_192I",
+        "REGSUB_MAX_COUNT_384I",
+        "REGSUB_MAX_COUNT_128I_C",
+        "REGSUB_MAX_COUNT_128I_M",
+        "REGSUB_MAX_COUNT_128I_R",
+        "REGSUB_MAX_COUNT_128I_NVME",
+        "REGSUB_MAX_COUNT_192I_C",
+        "REGSUB_MAX_COUNT_192I_M",
+        "REGSUB_MAX_COUNT_192I_R",
+        "REGSUB_MAX_COUNT_192I_NVME_C",
+        "REGSUB_MAX_COUNT_192I_NVME_M",
+        "REGSUB_MAX_COUNT_192I_NVME_R",
+        "REGSUB_MAX_COUNT_192I_HUGENVME",
+        "REGSUB_MAX_COUNT_384I_NVME_C",
+        "REGSUB_MAX_COUNT_384I_NVME_M",
+        "REGSUB_MAX_COUNT_384I_NVME_R",
         "REGSUB_HEADNODE_INSTANCE_TYPE",
         "REGSUB_HEARTBEAT_EMAIL",
         "REGSUB_HEARTBEAT_SCHEDULE",
         "REGSUB_HEARTBEAT_SCHEDULER_ROLE_ARN",
+        "REGSUB_SPOT_PRICE_WARN_THRESHOLD",
         "REGSUB_SLURM_ACCOUNTING_HEADNODE_NETWORKING",
         "REGSUB_SLURM_ACCOUNTING_DATABASE",
     },
@@ -78,19 +107,24 @@ def render_template(
     substitutions: Dict[str, str],
     *,
     required_keys: Optional[FrozenSet[str]] = None,
+    post_substitution: Optional[Callable[[str], str]] = None,
 ) -> str:
     """Replace all ``${REGSUB_*}`` tokens in *template_text*.
 
     Parameters
     ----------
     template_text:
-        Raw template content (e.g. from ``config/day_cluster/prod_cluster.yaml``).
+        Raw template content.
     substitutions:
         Mapping of key → value.  Keys should include the ``REGSUB_`` prefix
         (e.g. ``{"REGSUB_REGION": "us-west-2", ...}``).
     required_keys:
         Set of keys that **must** be present in *substitutions* with a
         non-empty value.  Defaults to :data:`REQUIRED_KEYS`.
+    post_substitution:
+        Optional ``str -> str`` applied to the fully substituted text.  Used to
+        apply document-level settings that must hold for *every* template
+        rather than only those authored to carry a token.
 
     Returns
     -------
@@ -115,6 +149,8 @@ def render_template(
     for key in sorted(substitutions):
         token = "${" + key + "}"
         result = result.replace(token, substitutions[key])
+    if post_substitution is not None:
+        result = post_substitution(result)
     return result
 
 
@@ -126,6 +162,7 @@ def write_init_artifacts(
     *,
     config_dir: Optional[Path] = None,
     required_keys: Optional[FrozenSet[str]] = None,
+    post_substitution: Optional[Callable[[str], str]] = None,
 ) -> Tuple[str, str]:
     """Copy template and write rendered init-template YAML.
 
@@ -148,6 +185,8 @@ def write_init_artifacts(
     config_dir:
         Override for the output directory (default ``~/.config/daylily``).
     required_keys:
+        Forwarded to :func:`render_template`.
+    post_substitution:
         Forwarded to :func:`render_template`.
 
     Returns
@@ -177,7 +216,12 @@ def write_init_artifacts(
 
     # 2. Rendered init template
     template_text = src.read_text(encoding="utf-8")
-    rendered = render_template(template_text, substitutions, required_keys=required_keys)
+    rendered = render_template(
+        template_text,
+        substitutions,
+        required_keys=required_keys,
+        post_substitution=post_substitution,
+    )
     init_template.write_text(rendered, encoding="utf-8")
 
     return str(yaml_init), str(init_template)

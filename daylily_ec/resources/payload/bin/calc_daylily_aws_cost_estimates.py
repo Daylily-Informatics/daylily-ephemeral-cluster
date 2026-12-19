@@ -12,7 +12,6 @@ import os
 import re
 import sys
 
-from daylily_ec.resources import resource_path
 from daylib.day_cost_ec2 import (  # type: ignore
     ConfigLoader,
     SpotPriceFetcher,
@@ -24,7 +23,7 @@ from daylib.day_cost_ec2 import (  # type: ignore
 
 
 def _parse_n_vcpus(partition: str) -> int:
-    m = re.search(r"(\\d+)$", partition)
+    m = re.search(r"(\d+)$", partition)
     if m:
         return int(m.group(1))
     return 192
@@ -34,8 +33,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--config",
-        default=str(resource_path("config/day_cluster/prod_cluster.yaml")),
-        help="Path to cluster YAML (default: packaged prod_cluster.yaml).",
+        required=True,
+        help="Path to your cluster YAML.",
     )
     p.add_argument(
         "--profile",

@@ -1,131 +1,48 @@
-# DRA FSx Strategy
+# How does S3 map to FSx for Lustre?
 
-This is the current DayEC data-plane model. FSx for Lustre is the high-performance namespace attached to the cluster. S3 buckets remain the durable storage layer.
+For a new cluster, AWS ParallelCluster 3.15.0 creates the filesystem and its
+startup data repository associations (DRAs). Each association maps a path
+inside the filesystem to an S3 prefix. The headnode and compute nodes mount
+the filesystem at `/fsx`.
 
-## Namespace Contract
+| Content | FSx association path | Path seen by the workflow | Data direction |
+| --- | --- | --- | --- |
+| Reference assets | `/references/` | `/fsx/references/` | From the configured reference source |
+| Sequencing inputs | `/sequencing_run_data/` | `/fsx/sequencing_run_data/` | Read-only input, with import of new and changed objects |
+| Analysis output | `/analysis_results/` | `/fsx/analysis_results/` | Writable results with the recorded sync mode |
 
-| Purpose | Headnode path | FSx API path | S3 side | Lifecycle |
-|---|---|---|---|---|
-| Reference data | `/fsx/references/` | `/references/` | `reference_s3_uri` | Created with the cluster |
-| Runtime assets | `/fsx/references/runtime_assets/` | `/references/runtime_assets/` | `reference_s3_uri/runtime_assets/` | Created with the reference DRA |
-| Control/validation data | `/fsx/control_data/...` | `/control_data/...` | `control_data_s3_uri/...` | Created on demand |
-| Staging | `/fsx/staging/staged_external_sequencing_data/...` | `/staging/staged_external_sequencing_data/...` | `<raw-seq-bucket>/staged_external_data/...` | Created on demand |
-| Run inputs | `/fsx/run_dir_mounts/<mount_id>/` | `/run_dir_mounts/<mount_id>/` | selected run prefix | Created and deleted on demand |
-| Workflow outputs | `/fsx/analysis_results/...` | `/analysis_results/...` | none by default | Local to the FSx filesystem until exported |
-| Direct analysis export | `/fsx/analysis_results/<executing_entity>/<analysis_id>/` | `/analysis_results/<executing_entity>/<analysis_id>/` | `s3://bucket/prefix/<executing_entity>/<analysis_id>/` | Temporary output DRA |
+Use the exact source and destination roots recorded at creation. A source
+prefix and a results prefix represent distinct ownership and write policies.
 
-Run-directory DRAs are read-oriented by default. They configure AutoImport events and no AutoExport policy. Export DRAs are created directly on one completed analysis directory, run one explicit FSx export task, and are detached after the task completes.
+## Which identifiers determine the path?
 
-## Cluster And Run Lifecycle
-
-```mermaid
-sequenceDiagram
-  participant Op as Operator
-  participant DyEC as dyec/daylily-ec
-  participant PC as ParallelCluster
-  participant FSx as FSx for Lustre
-  participant Ref as Reference S3 URI
-  participant Ctrl as Control-data S3 URI
-  participant Stage as S3 raw-seq staged_external_data prefix
-  participant Run as S3 run bucket
-  participant DayOA as DayOA on headnode
-  participant Out as S3 analysis bucket
-
-  Op->>DyEC: preflight and create
-  DyEC->>PC: render config and create cluster
-  PC->>FSx: mount /fsx
-  Ref-->>FSx: reference-data DRA /references/
-  Op->>DyEC: samples stage
-  Stage-->>FSx: staging DRA /staging/staged_external_sequencing_data/remote_stage_*/
-  Op->>DyEC: mounts create s3://.../RUN_ID/
-  Run-->>FSx: run DRA /run_dir_mounts/<mount_id>/
-  Op->>DyEC: workflow launch
-  DyEC->>DayOA: start tmux workflow
-  DayOA->>FSx: read /fsx/references, /fsx/references/runtime_assets, staged data, and /fsx/run_dir_mounts
-  DayOA->>FSx: write staged inputs under /fsx/staging
-  DayOA->>FSx: write /fsx/analysis_results/<executing_entity>/<analysis_id>
-  Op->>DyEC: export --source-path /fsx/analysis_results/<executing_entity>/<analysis_id>
-  DyEC->>FSx: create temporary DRA at /analysis_results/<executing_entity>/<analysis_id>/
-  FSx-->>Out: EXPORT_TO_REPOSITORY task to /<prefix>/<executing_entity>/<analysis_id>/
-  DyEC->>FSx: detach export DRA
-  Op->>DyEC: delete after receipt verification
-```
-
-## FSx And S3 Topology
+- A reference path follows the asset's key under the configured reference root.
+- A sequencing path keeps the **entire key relative to its input prefix**.
+  See the [sequencing input contract](sequencing_input_contract.md).
+- A new analysis lives at `/fsx/analysis_results/<cluster-name>/<analysis-id>/`.
+  The cluster name belongs in the mapped key once. The executing entity is
+  separate metadata. The create state's `analysis_results_binding` identifies
+  the filesystem, association, roots and policy.
+- A workflow checkout, its controller input and durable outputs belong under
+  the same analysis root. Retain the workflow's recorded subdirectory.
 
 ```mermaid
 flowchart LR
-  subgraph S3["Durable S3"]
-    Ref["Reference bucket including runtime_assets/"]
-    Ctrl["Control data bucket"]
-    Stage["Raw seq bucket staged_external_data/"]
-    RunA["Run bucket prefix RUN_A"]
-    RunB["Run bucket prefix RUN_B"]
-    Analysis["Analysis bucket prefix /<executing_entity>/<analysis_id>/"]
-  end
-
-  subgraph Lustre["FSx for Lustre mounted at /fsx"]
-    Data["/fsx/references"]
-    Assets["/fsx/references/runtime_assets"]
-    Control["/fsx/control_data/... on demand"]
-    Staging["/fsx/staging/... on demand"]
-    MntA["/fsx/run_dir_mounts/RUN_A"]
-    MntB["/fsx/run_dir_mounts/RUN_B"]
-    Results["/fsx/analysis_results/..."]
-    Export["temporary DRA on /fsx/analysis_results/<executing_entity>/<analysis_id>"]
-  end
-
-  Ref -->|reference DRA| Data
-  Data --> Assets
-  Ctrl -->|on-demand DRA| Control
-  Stage -->|on-demand DRA| Staging
-  RunA -->|ephemeral read DRA| MntA
-  RunB -->|ephemeral read DRA| MntB
-  Data --> Results
-  MntA --> Results
-  MntB --> Results
-  Results -->|exact completed analysis dir| Export
-  Export -->|FSx export task| Analysis
+  buckets["Reference and input prefixes"] -->|Import metadata| files[Visible paths]
+  files -->|Read file| cache[Cached input contents]
+  cache -->|Explicit input cache release| files
+  files --> work[Workflow]
+  work -->|Close output file| root[Analysis results]
+  root -->|Asynchronous export| destination[Cluster results prefix]
+  destination -->|When bidirectional| root
 ```
 
-## Pipeline Catalog Flow
+## What about existing filesystems?
 
-`config/daylily_pipeline_command_catalog.yaml` defines repositories and launch profiles. The DayOA repository and every DayOA command are pinned to `2.0.44`.
+Use each cluster's recorded layout. A deliberately attached, non-overlapping
+run prefix can have a mount under `/fsx/run_dir_mounts/<mount-id>/`. A
+historical analysis root can be keyed by its executing entity. Neither layout
+changes the mapping of an active cluster when a newer CLI is installed.
 
-Catalog `test_data_profile` entries make the source-mount contract explicit.
-`default_mounted` profiles read from default cluster DRAs such as `/fsx/references`
-or `/fsx/control_data`. `run_dra_required` profiles require `runs.tsv`
-`SOURCE_S3_URI` and `MOUNT_ID`; DYEC must verify or create
-`/fsx/run_dir_mounts/<MOUNT_ID>/` before launch. `none` profiles do not consume
-external source data.
-
-```mermaid
-flowchart TB
-  Catalog["Repository catalog v2"] --> Repo["daylily-omics-analysis @ 2.0.44"]
-  Repo --> Sample["sample_analysis"]
-  Repo --> Run["run_analysis"]
-
-  Sample --> Manifest["analysis_samples.tsv"]
-  Manifest --> Stage["dyec samples stage/run"]
-  Stage --> TSV["samples.tsv + units.tsv"]
-  TSV --> LaunchA["dyec workflow launch --stage-dir"]
-
-  Run --> Mount["dyec mounts create/verify"]
-  Mount --> Runs["runs.tsv"]
-  Runs --> LaunchB["dyec workflow launch --run-context-file"]
-
-  LaunchA --> DayOA["DayOA targets"]
-  LaunchB --> DayOA
-  DayOA --> Results["/fsx/analysis_results/..."]
-```
-
-## Export Rule
-
-Export is not automatic writeback from the run mount or reference mount. The supported export flow is:
-
-1. choose one completed directory under `/fsx/analysis_results/<executing_entity>/<analysis_id>`
-2. run `dyec export --source-path /fsx/analysis_results/<executing_entity>/<analysis_id> --destination-s3-uri s3://bucket/prefix/<executing_entity>/<analysis_id>/`
-3. keep `fsx_export.yaml`
-4. delete the cluster only after the receipt shows `status: success`, `task_lifecycle: SUCCEEDED`, and `detached: true`
-
-The bucket and parent prefix are always explicit. DayEC validates that the S3 key suffix matches the normalized source analysis directory and writes FSx task reports under `_daylily_monitor/fsx-export/...` inside the requested export prefix.
+For a missing mount, start from [its recorded association](monitoring_and_troubleshooting.md).
+For output and retirement, follow [the S3 lifecycle](s3_bucket_lifecycle.md).

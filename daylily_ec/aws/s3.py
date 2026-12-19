@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -31,17 +30,19 @@ logger = logging.getLogger(__name__)
 
 BUCKET_NAME_FILTER = "omics-analysis"
 
+ROLE_SEQUENCING = "sequencing_data"
 ROLE_REFERENCE = "reference"
 ROLE_CONTROL_DATA = "control_data"
 ROLE_STAGING = "staging"
 ROLE_EXPORT_DESTINATION = "export_destination"
 REQUIRED_S3_ROLES = (
+    ROLE_SEQUENCING,
     ROLE_REFERENCE,
     ROLE_CONTROL_DATA,
     ROLE_STAGING,
     ROLE_EXPORT_DESTINATION,
 )
-DISCOVERABLE_S3_ROLES = (*REQUIRED_S3_ROLES,)
+DISCOVERABLE_S3_ROLES = tuple(role for role in REQUIRED_S3_ROLES if role != ROLE_SEQUENCING)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -269,8 +270,6 @@ def _candidate_prefixes_for_role(role: str, bucket_name: str) -> Tuple[str, ...]
 def _role_contract_issues(
     s3_client: Any,
     spec: S3RoleSpec,
-    *,
-    verify_writable: bool = False,
 ) -> List[str]:
     issues: List[str] = []
 
@@ -288,6 +287,13 @@ def _role_contract_issues(
         issues.append(
             f"{spec.role}: URI prefix must be exactly {exact_prefix!r}, got {spec.prefix!r}"
         )
+
+    if spec.role == ROLE_SEQUENCING:
+        try:
+            # One bounded metadata request; never read or write sequencing contents.
+            s3_client.list_objects_v2(Bucket=spec.bucket, Prefix=(spec.prefix + "/") if spec.prefix else "", MaxKeys=1)
+        except Exception as exc:
+            issues.append(f"{spec.role}: unable to list configured input prefix: {exc}")
 
     if spec.role == ROLE_REFERENCE:
         version_key = role_prefix_key(spec, REFERENCE_VERSION_KEY)
@@ -314,36 +320,11 @@ def _role_contract_issues(
         if not prefix_exists:
             issues.append(f"{spec.role}: missing objects under {key_prefix}")
 
-    if verify_writable and spec.role == ROLE_EXPORT_DESTINATION:
-        write_issue = _verify_export_destination_writable(s3_client, spec)
-        if write_issue:
-            issues.append(write_issue)
-
     return issues
 
 
-def _verify_export_destination_writable(s3_client: Any, spec: S3RoleSpec) -> str:
-    preflight_prefix = role_prefix_key(spec, "dayec-preflight/")
-    key = f"{preflight_prefix}write-check-{uuid.uuid4().hex}.txt"
-    try:
-        s3_client.put_object(
-            Bucket=spec.bucket,
-            Key=key,
-            Body=b"dayec export destination preflight\n",
-        )
-    except Exception as exc:
-        return f"{spec.role}: unable to write temporary object under {preflight_prefix}: {exc}"
-
-    try:
-        s3_client.delete_object(Bucket=spec.bucket, Key=key)
-    except Exception as exc:
-        return f"{spec.role}: wrote temporary object but could not delete {key}: {exc}"
-
-    return ""
-
-
 def _role_candidate_meets_contract(s3_client: Any, spec: S3RoleSpec) -> bool:
-    return not _role_contract_issues(s3_client, spec, verify_writable=False)
+    return not _role_contract_issues(s3_client, spec)
 
 
 def list_role_candidate_uris(
@@ -415,17 +396,24 @@ def verify_s3_roles(
             for role, spec in specs.items()
         },
         "buckets": sorted({spec.bucket for spec in specs.values()}),
+        "capability_boundary": {
+            "preflight_is_read_only": True,
+            "s3_put_capability_proven_by": "successful FSx export task and receipt",
+            "s3_delete_actions_supported": False,
+        },
         "issues": issues,
     }
 
     for role, spec in specs.items():
-        issues.extend(
-            _role_contract_issues(
-                s3_client,
-                spec,
-                verify_writable=role == ROLE_EXPORT_DESTINATION,
-            )
-        )
+        if role == ROLE_SEQUENCING:
+            bucket_region = _resolve_bucket_region(s3_client, spec.bucket)
+            details["roles"][role]["region"] = bucket_region
+            if not region or bucket_region != region:
+                issues.append(
+                    f"{role}: NEW/CHANGED automatic import requires the sequencing bucket "
+                    f"and cluster in the same region; bucket={bucket_region!r}, cluster={region!r}."
+                )
+        issues.extend(_role_contract_issues(s3_client, spec))
 
     return not issues, details
 
@@ -517,6 +505,7 @@ def bucket_url(bucket_name: str) -> str:
 def make_s3_bucket_preflight_step(
     aws_ctx: Any,
     *,
+    sequencing_data_s3_uri: str = "",
     reference_s3_uri: str = "",
     control_data_s3_uri: str = "",
     stage_s3_uri: str = "",
@@ -539,6 +528,7 @@ def make_s3_bucket_preflight_step(
     def step(report: PreflightReport) -> PreflightReport:
         region = report.region or aws_ctx.region
         role_values = {
+            ROLE_SEQUENCING: sequencing_data_s3_uri,
             ROLE_REFERENCE: reference_s3_uri,
             ROLE_CONTROL_DATA: control_data_s3_uri,
             ROLE_STAGING: stage_s3_uri,

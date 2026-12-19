@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from daylily_ec.aws.budgets import (
     CLUSTER_THRESHOLDS,
     GLOBAL_BUDGET_NAME,
@@ -19,9 +21,14 @@ from daylily_ec.aws.budgets import (
     ensure_cluster_budget,
     ensure_global_budget,
     make_budget_preflight_step,
+    update_budget_limit,
     update_tags_file,
 )
 from daylily_ec.state.models import CheckStatus
+
+
+class _BudgetNotFound(Exception):
+    response = {"Error": {"Code": "NotFoundException"}}
 
 
 # ---------------------------------------------------------------------------
@@ -32,12 +39,44 @@ from daylily_ec.state.models import CheckStatus
 def _budgets_client(budgets_list=None, create_ok=True):
     """Return a mock budgets client."""
     c = MagicMock()
-    c.describe_budgets.return_value = {
-        "Budgets": budgets_list or [],
-    }
+    budgets = budgets_list or []
+
+    def describe_budget(AccountId, BudgetName):
+        _ = AccountId
+        for budget in budgets:
+            if budget.get("BudgetName") == BudgetName:
+                return {"Budget": budget}
+        raise _BudgetNotFound(f"Budget {BudgetName} not found")
+
+    c.describe_budget.side_effect = describe_budget
+
+    def update_budget(AccountId, NewBudget):
+        _ = AccountId
+        for index, budget in enumerate(budgets):
+            if budget.get("BudgetName") == NewBudget.get("BudgetName"):
+                budgets[index] = dict(NewBudget)
+                return {}
+        raise _BudgetNotFound(f"Budget {NewBudget.get('BudgetName')} not found")
+
+    c.update_budget.side_effect = update_budget
+    c.describe_budgets.return_value = {"Budgets": budgets}
     if not create_ok:
         c.create_budget.side_effect = Exception("boom")
     return c
+
+
+def _fixed_monthly_budget(amount="200"):
+    return {
+        "BudgetName": "cluster-a",
+        "BudgetLimit": {"Amount": amount, "Unit": "USD"},
+        "BudgetType": "COST",
+        "CostFilters": {"TagKeyValue": ["user:aws-parallelcluster-clustername$cluster-a"]},
+        "CostTypes": {"IncludeTax": True, "UseBlended": False},
+        "TimeUnit": "MONTHLY",
+        "TimePeriod": {"Start": "start", "End": "end"},
+        "CalculatedSpend": {"ActualSpend": {"Amount": "12", "Unit": "USD"}},
+        "LastUpdatedTime": "read-only",
+    }
 
 
 def _s3_client(existing_body=None):
@@ -84,13 +123,12 @@ class TestConstants:
 
 class TestBuildBudgetDict:
     def test_shape_matches_bash(self):
-        d = _build_budget_dict("mybudget", "200", "myproject", "mycluster")
+        d = _build_budget_dict("mybudget", "200", "mycluster")
         assert d["BudgetLimit"] == {"Amount": "200", "Unit": "USD"}
         assert d["BudgetName"] == "mybudget"
         assert d["BudgetType"] == "COST"
         assert d["TimeUnit"] == "MONTHLY"
         assert d["CostFilters"]["TagKeyValue"] == [
-            "user:aws-parallelcluster-project$myproject",
             "user:aws-parallelcluster-clustername$mycluster",
         ]
         ct = d["CostTypes"]
@@ -109,7 +147,7 @@ class TestBuildBudgetDict:
         assert ct["UseBlended"] is False
 
     def test_amount_is_string(self):
-        d = _build_budget_dict("b", 300, "p", "c")
+        d = _build_budget_dict("b", 300, "c")
         assert d["BudgetLimit"]["Amount"] == "300"
 
 
@@ -150,10 +188,15 @@ class TestBudgetExists:
         c = _budgets_client([])
         assert budget_exists(c, "123", "foo") is False
 
-    def test_api_error_returns_false(self):
+    def test_api_error_raises(self):
         c = MagicMock()
-        c.describe_budgets.side_effect = Exception("forbidden")
-        assert budget_exists(c, "123", "foo") is False
+        c.describe_budget.side_effect = Exception("forbidden")
+        try:
+            budget_exists(c, "123", "foo")
+        except Exception as exc:
+            assert "forbidden" in str(exc)
+        else:
+            raise AssertionError("budget_exists should raise non-NotFound API errors")
 
 
 # ===================================================================
@@ -163,10 +206,10 @@ class TestBudgetExists:
 
 class TestClusterBudgetName:
     def test_format(self):
-        assert cluster_budget_name("us-west-2b", "mycluster") == "da-us-west-2b-mycluster"
+        assert cluster_budget_name("us-west-2b", "mycluster") == "mycluster"
 
     def test_different_az(self):
-        assert cluster_budget_name("us-east-1a", "cl") == "da-us-east-1a-cl"
+        assert cluster_budget_name("us-east-1a", "cl") == "cl"
 
 
 # ===================================================================
@@ -177,7 +220,7 @@ class TestClusterBudgetName:
 class TestCreateBudget:
     def test_creates_when_not_exists(self):
         c = _budgets_client([])
-        create_budget(c, "111", "b1", "200", "p1", "c1")
+        create_budget(c, "111", "b1", "200", "c1")
         c.create_budget.assert_called_once()
         call_kw = c.create_budget.call_args
         budget_arg = (
@@ -192,8 +235,217 @@ class TestCreateBudget:
 
     def test_skips_when_exists(self):
         c = _budgets_client([{"BudgetName": "b1"}])
-        create_budget(c, "111", "b1", "200", "p1", "c1")
+        create_budget(c, "111", "b1", "200", "c1")
         c.create_budget.assert_not_called()
+
+
+# ===================================================================
+# update_budget_limit
+# ===================================================================
+
+
+class TestUpdateBudgetLimit:
+    def test_updates_only_fixed_limit_and_preserves_mutable_contract(self):
+        budget = _fixed_monthly_budget()
+        client = _budgets_client([budget])
+
+        result = update_budget_limit(
+            client,
+            "111",
+            "cluster-a",
+            "300.00",
+            expected_current_amount="200.0",
+        )
+
+        assert result.previous_amount == "200"
+        assert result.requested_amount == "300.00"
+        assert result.observed_amount == "300.00"
+        assert result.unit == "USD"
+        assert result.changed is True
+        assert result.dry_run is False
+        assert result.update_submitted is True
+        request = client.update_budget.call_args.kwargs
+        assert request["AccountId"] == "111"
+        assert request["NewBudget"] == {
+            "BudgetName": "cluster-a",
+            "BudgetLimit": {"Amount": "300.00", "Unit": "USD"},
+            "BudgetType": "COST",
+            "CostFilters": budget["CostFilters"],
+            "CostTypes": budget["CostTypes"],
+            "TimeUnit": "MONTHLY",
+            "TimePeriod": budget["TimePeriod"],
+        }
+        assert "CalculatedSpend" not in request["NewBudget"]
+        assert "LastUpdatedTime" not in request["NewBudget"]
+
+    def test_preserves_expression_filter_contract_without_legacy_fields(self):
+        budget = _fixed_monthly_budget()
+        budget.pop("CostFilters")
+        budget.pop("CostTypes")
+        budget["FilterExpression"] = {"Tags": {"Key": "cluster", "Values": ["cluster-a"]}}
+        budget["Metrics"] = ["UnblendedCost"]
+        client = _budgets_client([budget])
+
+        update_budget_limit(
+            client,
+            "111",
+            "cluster-a",
+            "300",
+            expected_current_amount="200",
+        )
+
+        new_budget = client.update_budget.call_args.kwargs["NewBudget"]
+        assert new_budget["FilterExpression"] == budget["FilterExpression"]
+        assert new_budget["Metrics"] == budget["Metrics"]
+        assert "CostFilters" not in new_budget
+        assert "CostTypes" not in new_budget
+
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            lambda budget: budget.update(
+                {
+                    "FilterExpression": {"Tags": {"Key": "cluster", "Values": ["cluster-a"]}},
+                    "Metrics": ["UnblendedCost"],
+                }
+            ),
+            lambda budget: budget.pop("CostTypes"),
+        ],
+    )
+    def test_rejects_mixed_or_incomplete_filter_contract(self, mutation):
+        budget = _fixed_monthly_budget()
+        mutation(budget)
+        client = _budgets_client([budget])
+
+        with pytest.raises(ValueError, match="filter contract|CostFilters/CostTypes"):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                "300",
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_not_called()
+
+    def test_dry_run_validates_without_submitting(self):
+        client = _budgets_client([_fixed_monthly_budget()])
+
+        result = update_budget_limit(
+            client,
+            "111",
+            "cluster-a",
+            "300",
+            expected_current_amount="200",
+            dry_run=True,
+        )
+
+        assert result.changed is True
+        assert result.dry_run is True
+        assert result.update_submitted is False
+        assert result.observed_amount == "200"
+        client.update_budget.assert_not_called()
+
+    def test_equal_limit_is_an_idempotent_no_op(self):
+        client = _budgets_client([_fixed_monthly_budget("200.00")])
+
+        result = update_budget_limit(
+            client,
+            "111",
+            "cluster-a",
+            "200",
+            expected_current_amount="200",
+        )
+
+        assert result.changed is False
+        assert result.update_submitted is False
+        assert result.observed_amount == "200.00"
+        client.update_budget.assert_not_called()
+
+    def test_expected_limit_mismatch_fails_before_update(self):
+        client = _budgets_client([_fixed_monthly_budget("250")])
+
+        with pytest.raises(ValueError, match="expected current limit 200 USD but observed 250 USD"):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                "300",
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_not_called()
+
+    @pytest.mark.parametrize("amount", ["", "0", "-1", "NaN", "Infinity", "abc"])
+    def test_invalid_replacement_limit_fails_before_update(self, amount):
+        client = _budgets_client([_fixed_monthly_budget()])
+
+        with pytest.raises(ValueError, match="budget amount must be a positive USD decimal"):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                amount,
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("field", "value", "message"),
+        [
+            ("BudgetType", "USAGE", "must be a COST budget"),
+            ("TimeUnit", "ANNUALLY", "must use the MONTHLY time unit"),
+            ("PlannedBudgetLimits", {"1": {"Amount": "200", "Unit": "USD"}}, "planned"),
+            ("AutoAdjustData", {"AutoAdjustType": "HISTORICAL"}, "auto-adjusting"),
+            ("BudgetLimit", {"Amount": "200", "Unit": "GB"}, "unit must be USD"),
+        ],
+    )
+    def test_rejects_non_fixed_monthly_usd_budget(self, field, value, message):
+        budget = _fixed_monthly_budget()
+        budget[field] = value
+        client = _budgets_client([budget])
+
+        with pytest.raises(ValueError, match=message):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                "300",
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_not_called()
+
+    def test_missing_budget_fails_before_update(self):
+        client = _budgets_client([])
+
+        with pytest.raises(ValueError, match="does not exist"):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                "300",
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_not_called()
+
+    def test_readback_mismatch_fails(self):
+        budget = _fixed_monthly_budget()
+        client = MagicMock()
+        client.describe_budget.return_value = {"Budget": budget}
+
+        with pytest.raises(RuntimeError, match="update verification failed"):
+            update_budget_limit(
+                client,
+                "111",
+                "cluster-a",
+                "300",
+                expected_current_amount="200",
+            )
+
+        client.update_budget.assert_called_once()
 
 
 # ===================================================================
@@ -220,6 +472,11 @@ class TestCreateNotifications:
         # Should not raise
         create_notifications(c, "111", "b1", [50], "a@b.com")
 
+    def test_blank_email_skips_notifications(self):
+        c = MagicMock()
+        create_notifications(c, "111", "b1", [75], "")
+        c.create_notification.assert_not_called()
+
 
 # ===================================================================
 # update_tags_file
@@ -241,6 +498,12 @@ class TestUpdateTagsFile:
         body = c.put_object.call_args.kwargs["Body"].decode("utf-8")
         assert "old_proj\tubuntu,admin\n" in body
         assert "new_proj\tubuntu,dev\n" in body
+
+    def test_replaces_existing_project_line(self):
+        c = _s3_client(existing_body="proj1\tubuntu,old\nother\tubuntu\nproj1\tubuntu,dupe\n")
+        update_tags_file(c, "mybucket", "proj1", "new", "us-west-2")
+        body = c.put_object.call_args.kwargs["Body"].decode("utf-8")
+        assert body == "proj1\tubuntu,new\nother\tubuntu\n"
 
     def test_bucket_name_used(self):
         c = _s3_client(existing_body=None)
@@ -304,6 +567,7 @@ class TestEnsureGlobalBudget:
         )
         assert name == GLOBAL_BUDGET_NAME
         bc.create_budget.assert_not_called()
+        sc.put_object.assert_called_once()
 
 
 # ===================================================================
@@ -327,14 +591,14 @@ class TestEnsureClusterBudget:
             bucket_name="bkt",
             allowed_users="u1",
         )
-        assert name == "da-us-west-2b-cl1"
+        assert name == "cl1"
         bc.create_budget.assert_called_once()
         # 1 notification for cluster: 75
         assert bc.create_notification.call_count == 1
         sc.put_object.assert_called_once()
 
     def test_skips_when_exists(self):
-        bc = _budgets_client([{"BudgetName": "da-us-west-2b-cl1"}])
+        bc = _budgets_client([{"BudgetName": "cl1"}])
         sc = _s3_client()
         name = ensure_cluster_budget(
             bc,
@@ -348,8 +612,31 @@ class TestEnsureClusterBudget:
             bucket_name="bkt",
             allowed_users="u1",
         )
-        assert name == "da-us-west-2b-cl1"
+        assert name == "cl1"
         bc.create_budget.assert_not_called()
+        sc.put_object.assert_called_once()
+
+    def test_cluster_budget_ignores_project_tag_filter(self):
+        bc = _budgets_client([])
+        sc = _s3_client(existing_body=None)
+        name = ensure_cluster_budget(
+            bc,
+            sc,
+            "111",
+            amount="200",
+            cluster_name="cl1",
+            email="a@b.com",
+            region="us-west-2",
+            region_az="us-west-2b",
+            bucket_name="bkt",
+            allowed_users="u1",
+        )
+        assert name == "cl1"
+        budget_arg = bc.create_budget.call_args.kwargs["Budget"]
+        assert budget_arg["BudgetName"] == "cl1"
+        assert budget_arg["CostFilters"]["TagKeyValue"] == [
+            "user:aws-parallelcluster-clustername$cl1",
+        ]
 
 
 # ===================================================================
@@ -362,7 +649,7 @@ class TestMakeBudgetPreflightStep:
         bc = _budgets_client(
             [
                 {"BudgetName": GLOBAL_BUDGET_NAME},
-                {"BudgetName": "da-us-west-2b-cl"},
+                {"BudgetName": "cl"},
             ]
         )
         r = make_budget_preflight_step(
@@ -385,7 +672,7 @@ class TestMakeBudgetPreflightStep:
             region_az="us-west-2b",
         )
         assert r.status == CheckStatus.WARN
-        assert "da-us-west-2b-cl" in r.remediation
+        assert "cl" in r.remediation
 
     def test_neither_exist_warn(self):
         bc = _budgets_client([])
@@ -397,10 +684,10 @@ class TestMakeBudgetPreflightStep:
         )
         assert r.status == CheckStatus.WARN
         assert GLOBAL_BUDGET_NAME in r.remediation
-        assert "da-us-west-2b-cl" in r.remediation
+        assert "cl" in r.remediation
 
     def test_cluster_only_warn(self):
-        bc = _budgets_client([{"BudgetName": "da-us-west-2b-cl"}])
+        bc = _budgets_client([{"BudgetName": "cl"}])
         r = make_budget_preflight_step(
             bc,
             "111",
@@ -445,3 +732,15 @@ class TestMakeBudgetPreflightStep:
         assert "global_exists" in r.details
         assert "cluster_budget" in r.details
         assert "cluster_exists" in r.details
+
+    def test_api_error_fails(self):
+        bc = MagicMock()
+        bc.describe_budget.side_effect = Exception("AccessDenied")
+        r = make_budget_preflight_step(
+            bc,
+            "111",
+            cluster_name="cl",
+            region_az="us-west-2b",
+        )
+        assert r.status == CheckStatus.FAIL
+        assert "AccessDenied" in r.details["error"]

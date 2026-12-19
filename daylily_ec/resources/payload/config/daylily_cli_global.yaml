@@ -1,9 +1,11 @@
 ---
 daylily:
-  git_ephemeral_cluster_repo_tag: 7.0.0
-  git_ephemeral_cluster_repo_release_tag: 7.0.0
-  git_ephemeral_cluster_repo: https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git
+  # Supply the approved HTTPS or SSH repository URL, ending in .git.
+  git_ephemeral_cluster_repo: "https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git"
+  analysis_results_bucket: ""
   analysis_root: /fsx/analysis_results/
-  sentieon_lic_path: /fsx/references/runtime_assets/cached_envs/Life_Sciences_Manufacturing_Corporation_eval.lic
+  sentieon_license:
+    mode: server
+    endpoint: ""  # Operator-supplied host:port, without credentials
   sentieon_tmpdir: /dev/shm/
-  sentieon_install_dir: /fsx/references/runtime_assets/cached_envs/sentieon-genomics-202503.02/
+  sentieon_install_dir: /fsx/references/runtime_assets/cached_envs/sentieon-genomics-202503.04/

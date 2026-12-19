@@ -64,8 +64,8 @@ if [[ "$mode" == "dev" ]]; then
     --port $port \
     --timeout-keep-alive 303 \
     --host $host  \
-    --ssl-certfile  /etc/letsencrypt/live/dyly.bio/fullchain.pem \
-    --ssl-keyfile /etc/letsencrypt/live/dyly.bio/privkey.pem
+    --ssl-certfile  /etc/letsencrypt/live/lab.example.invalid/fullchain.pem \
+    --ssl-keyfile /etc/letsencrypt/live/lab.example.invalid/privkey.pem
 
 elif [[ "$mode" == "prod" ]]; then
   num_workers=4
@@ -78,8 +78,8 @@ elif [[ "$mode" == "prod" ]]; then
     --log-level trace \
     --timeout 303 \
     --bind $host:$port \
-    --certfile /etc/letsencrypt/live/dyly.bio/fullchain.pem \
-    --keyfile  /etc/letsencrypt/live/dyly.bio/privkey.pem
+    --certfile /etc/letsencrypt/live/lab.example.invalid/fullchain.pem \
+    --keyfile  /etc/letsencrypt/live/lab.example.invalid/privkey.pem
 else
   echo "Invalid mode: $mode"
   echo "Use --mode <dev|prod> to specify the run mode."
