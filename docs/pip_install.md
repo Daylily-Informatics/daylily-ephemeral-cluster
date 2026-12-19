@@ -1,52 +1,29 @@
-# Pip Install
+# Install DYEC in an existing Python environment
 
-The preferred development and operator path from a checkout is:
+Use a dedicated Python environment that satisfies the
+[package metadata](../pyproject.toml). This source targets Python 3.10 or
+later and pins AWS ParallelCluster 3.15.0 and `cli-core-yo` 2.2.0.
+Package metadata owns the complete dependency list.
 
-```bash
-source ./activate
-```
-
-Use pip install only when building an external environment that will provide the same prerequisites.
-
-## Install
+For development, point `DYEC_CHECKOUT` at an absolute checkout path and
+install it using the intended environment's interpreter.
 
 ```bash
-python -m pip install -e .
+python -m pip install --editable "${DYEC_CHECKOUT:?Set the checkout root}"
+dyec --help
 ```
 
-The package exposes:
+The installed console entry point is `dyec`. The
+[checkout environment](DAY_EC_ENVIRONMENT.md) provides the Conda-based
+installation route. Use one environment for the selected revision.
 
-- `daylily-ec`
-- `dyec`
+## What is installed?
 
-Both commands call `daylily_ec.cli:main`.
+The package contains the command implementation and resource payload.
+The catalog and cluster templates belong to that same release. When
+developing changes to either resource, update the source and packaged
+copies together. Keep site values in the operator's configuration.
 
-## External Prerequisites
-
-The shell still needs:
-
-- AWS CLI
-- AWS Session Manager plugin
-- ParallelCluster CLI compatible with this repo
-- Conda or another Python environment with the package dependencies installed
-
-Verify:
-
-```bash
-dyec --json version
-daylily-ec --json version
-pcluster version
-aws --version
-session-manager-plugin
-```
-
-## Catalog Resources
-
-Installed packages use packaged resources under `daylily_ec/resources/payload/`. The packaged repository catalog must match the source catalog. Current DayOA pins are `2.0.44`.
-
-For local development after changing catalog or resource files:
-
-```bash
-python -m pip install -e .
-dyec repositories commands --command-id illumina_run_qc
-```
+The workflow checkout, its licensed tools, AWS identity, Session Manager
+plugin and cloud resources are separate prerequisites. A Python installation
+does not provision a cluster. Continue with [the quick start](quickest_start.md).

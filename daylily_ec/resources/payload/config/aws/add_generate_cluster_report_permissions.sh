@@ -9,7 +9,7 @@ export AWS_PROFILE="YOURADMINUSERPROFILE"
 
 GROUP_NAME="${GROUP_NAME:-daylily-ephemeral-cluster}"
 USER_NAME="${USER_NAME:-daylily-service}"
-ACCOUNT_ID="${ACCOUNT_ID:-108782052779}"
+ACCOUNT_ID="${ACCOUNT_ID:?Set ACCOUNT_ID explicitly}"
 
 aws iam create-policy \
   --policy-name DaylilyCostRead \

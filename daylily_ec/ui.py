@@ -1,4 +1,4 @@
-"""Colorized console output for daylily-ec workflows.
+"""Colorized console output for dyec workflows.
 
 Thin wrapper around :mod:`rich` that degrades gracefully when stdout
 is not a TTY (e.g. piped, CI, cron).  All user-facing status messages

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from daylily_ec.aws.heartbeat import (
     HeartbeatNames,
     delete_heartbeat_resources,
@@ -77,7 +79,7 @@ class TestEnsureTopicAndSubscription:
         sns = MagicMock()
         sns.create_topic.return_value = {"TopicArn": "arn:aws:sns:us-west-2:123:t"}
         sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}
-        arn = ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
+        arn = ensure_topic_and_subscription(sns, "t", "a@b.com")
         assert arn == "arn:aws:sns:us-west-2:123:t"
         sns.subscribe.assert_called_once()
 
@@ -87,26 +89,16 @@ class TestEnsureTopicAndSubscription:
         sns.list_subscriptions_by_topic.return_value = {
             "Subscriptions": [{"Protocol": "email", "Endpoint": "a@b.com"}]
         }
-        ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
+        ensure_topic_and_subscription(sns, "t", "a@b.com")
         sns.subscribe.assert_not_called()
 
-    def test_auth_error_falls_back_to_existing(self):
+    def test_auth_error_fails_without_constructing_topic_arn(self):
         sns = MagicMock()
         sns.create_topic.side_effect = _client_error("AuthorizationError")
-        sns.get_topic_attributes.return_value = {}
-        sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}
-        arn = ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
-        assert "arn:aws:sns:us-west-2:123:t" == arn
-
-    def test_auth_error_no_existing_topic_raises(self):
-        sns = MagicMock()
-        sns.create_topic.side_effect = _client_error("AuthorizationError")
-        sns.get_topic_attributes.side_effect = Exception("not found")
-        try:
-            ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
-            assert False, "Should have raised"
-        except RuntimeError as exc:
-            assert "forbidden" in str(exc).lower()
+        with pytest.raises(RuntimeError, match="Grant SNS:CreateTopic"):
+            ensure_topic_and_subscription(sns, "t", "a@b.com")
+        sns.get_topic_attributes.assert_not_called()
+        sns.list_subscriptions_by_topic.assert_not_called()
 
     def test_subscribe_auth_error_raises_runtime(self):
         sns = MagicMock()
@@ -114,7 +106,7 @@ class TestEnsureTopicAndSubscription:
         sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}
         sns.subscribe.side_effect = _client_error("AuthorizationError")
         try:
-            ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
+            ensure_topic_and_subscription(sns, "t", "a@b.com")
             assert False, "Should have raised"
         except RuntimeError as exc:
             assert "subscription" in str(exc).lower()
@@ -123,7 +115,7 @@ class TestEnsureTopicAndSubscription:
         sns = MagicMock()
         sns.create_topic.side_effect = _client_error("InternalError")
         try:
-            ensure_topic_and_subscription(sns, "t", "a@b.com", "us-west-2", "123")
+            ensure_topic_and_subscription(sns, "t", "a@b.com")
             assert False, "Should have raised"
         except Exception as exc:
             assert _error_code(exc) == "InternalError"
@@ -139,7 +131,7 @@ class TestCreateOrUpdateSchedule:
         sch.create_schedule.assert_called_once()
         sch.update_schedule.assert_not_called()
 
-    def test_conflict_falls_back_to_update(self):
+    def test_conflict_updates_existing_schedule(self):
         sch = MagicMock()
         sch.create_schedule.side_effect = _client_error("ConflictException")
         create_or_update_schedule(sch, "s1", "rate(60 minutes)", "role", "topic", "msg")
@@ -186,7 +178,6 @@ class TestEnsureHeartbeat:
             sch,
             cluster_name="cl",
             region="us-west-2",
-            account_id="123",
             email="a@b.com",
             schedule_expression="rate(60 minutes)",
             role_arn="arn:aws:iam::123:role/r",
@@ -207,7 +198,6 @@ class TestEnsureHeartbeat:
             sch,
             cluster_name="cl",
             region="us-west-2",
-            account_id="123",
             email="a@b.com",
             schedule_expression="rate(60 minutes)",
             role_arn="role",

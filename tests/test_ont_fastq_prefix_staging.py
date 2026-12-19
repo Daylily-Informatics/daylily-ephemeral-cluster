@@ -27,15 +27,26 @@ def _write_ont_fastq_manifest(
     tmp_path: Path,
     *,
     run_id: str = "ONT.run_01",
-    prefix: str = "s3://bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/",
+    prefix: str = "s3://bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/",
     flowcell_id: str | None = "FLO-PRO114M",
     include_flowcell_column: bool = True,
 ) -> Path:
     header = [
+        "SPECIMEN_ID",
+        "SPECIMEN_EUID",
+        "SAMPLEID",
+        "SAMPLE_EUID",
+        "ANALYSIS_UNIT_UID",
+        "LIBRARY_EUID",
         "RUN_ID",
-        "SAMPLE_ID",
         "EXPERIMENTID",
         "SAMPLE_TYPE",
+        "SAMPLESOURCE",
+        "SPECIMEN_TYPE",
+        "SAMPLECLASS",
+        "SAMPLEUSE",
+        "ORDER_TYPE",
+        "BIOLOGICAL_SEX",
         "LIB_PREP",
         "SEQ_VENDOR",
         "SEQ_PLATFORM",
@@ -51,10 +62,21 @@ def _write_ont_fastq_manifest(
         "EXTERNAL_SAMPLE_ID",
     ]
     row = [
-        run_id,
+        "HG003-specimen",
+        "fixture-specimen-003",
         "HG003",
+        "fixture-sample-003",
+        "HG003-ont-3x",
+        "fixture-library-003",
+        run_id,
         "3x",
         "gdna",
+        "blood",
+        "whole_blood",
+        "research",
+        "positive_control",
+        "positive_control",
+        "male",
         "SQK-LSK114",
         "ONT",
         "PROMETHION",
@@ -108,15 +130,26 @@ def _install_fake_ont_prefix_stager(monkeypatch: pytest.MonkeyPatch) -> list[dic
 
 def _ont_fastq_manifest_row(
     *,
-    prefix: str = "s3://bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/",
+    prefix: str = "s3://bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/",
     flowcell_id: str = "FLO-PRO114M",
 ) -> module.ManifestRow:
     return module.build_manifest_row(
         {
+            "SPECIMEN_ID": "HG003-specimen",
+            "SPECIMEN_EUID": "fixture-specimen-003",
+            "SAMPLEID": "HG003",
+            "SAMPLE_EUID": "fixture-sample-003",
+            "ANALYSIS_UNIT_UID": "HG003-ont-3x",
+            "LIBRARY_EUID": "fixture-library-003",
             "RUN_ID": "ONT.run_01",
-            "SAMPLE_ID": "HG003",
             "EXPERIMENTID": "3x",
             "SAMPLE_TYPE": "gdna",
+            "SAMPLESOURCE": "blood",
+            "SPECIMEN_TYPE": "whole_blood",
+            "SAMPLECLASS": "research",
+            "SAMPLEUSE": "positive_control",
+            "ORDER_TYPE": "positive_control",
+            "BIOLOGICAL_SEX": "male",
             "LIB_PREP": "SQK-LSK114",
             "SEQ_VENDOR": "ONT",
             "SEQ_PLATFORM": "PROMETHION",
@@ -145,23 +178,23 @@ def _fake_aws_command_for_ont_prefix(
 ) -> Any:
     marker_contents = [
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/pod5_pass/read.pod5",
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/pod5_pass/read.pod5",
             "Size": 1024,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/final_summary_FLO-PRO114M.txt",
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/final_summary_FLO-PRO114M.txt",
             "Size": 256,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/sample_sheet_20260401.csv",
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/sample_sheet_20260401.csv",
             "Size": 128,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/sequencing_summary_FLO-PRO114M.txt",
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/sequencing_summary_FLO-PRO114M.txt",
             "Size": 128,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/report_FLO-PRO114M.html",
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/report_FLO-PRO114M.html",
             "Size": 128,
         },
     ]
@@ -188,7 +221,7 @@ def _fake_aws_command_for_ont_prefix(
         if args[:3] == [
             "s3",
             "cp",
-            "s3://bucket/ont/HG003/20260401_ONT_run.01/final_summary_FLO-PRO114M.txt",
+            "s3://bucket/ont/HG003/20000101_ONT_EXAMPLE.01/final_summary_FLO-PRO114M.txt",
         ]:
             return _completed(
                 args,
@@ -231,9 +264,9 @@ def _stage_prefix_with_fake_s3(
     monkeypatch.setattr(
         module, "aws_command", _fake_aws_command_for_ont_prefix(contents, command_log)
     )
-    sample_prefix = "20260401-ONT-run-01_HG003-PROMETHION-SQK-LSK114-gdna-3x_D0_0"
+    sample_prefix = "20000101-ONT-EXAMPLE-01_HG003-PROMETHION-SQK-LSK114-gdna-3x_D0_0"
     staged_r1, created = stage_ont_fastq_prefix(
-        "s3://bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/",
+        "s3://bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/",
         flowcell_id=flowcell_id,
         sample_prefix=sample_prefix,
         dest_fsx_dir=f"/fsx/staging/staged_external_sequencing_data/remote_stage_test/{sample_prefix}",
@@ -311,21 +344,21 @@ def test_process_samples_emits_r1_only_ont_prefix_row_and_sanitizes_run_id(
         rows=rows,
     )
 
-    assert run_ids == ["20260401-ONT-run-01"]
+    assert run_ids == ["20000101-ONT-EXAMPLE-01"]
     assert len(samples_rows) == 1
     assert len(units_rows) == 1
     assert len(stage_calls) == 1
     assert (
         stage_calls[0]["prefix"]
-        == "s3://bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        == "s3://bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
     )
     assert stage_calls[0]["flowcell_id"] == "FLO-PRO114M"
-    assert stage_calls[0]["sample_prefix"].startswith("20260401-ONT-run-01_")
-    assert "20260401_ONT_run.01" not in stage_calls[0]["sample_prefix"]
-    assert "20260401-ONT-run.01" not in stage_calls[0]["sample_prefix"]
+    assert stage_calls[0]["sample_prefix"].startswith("20000101-ONT-EXAMPLE-01_")
+    assert "20000101_ONT_EXAMPLE.01" not in stage_calls[0]["sample_prefix"]
+    assert "20000101-ONT-EXAMPLE.01" not in stage_calls[0]["sample_prefix"]
 
     units_row = units_rows[0]
-    assert units_row["RUNID"] == "20260401-ONT-run-01"
+    assert units_row["RUNID"] == "20000101-ONT-EXAMPLE-01"
     assert units_row["SEQ_VENDOR"] == "ONT"
     assert units_row["SEQ_PLATFORM"] == "PROMETHION"
     assert units_row["ONT_R1_PATH"] == created_files[0]
@@ -341,17 +374,17 @@ def test_stage_ont_fastq_prefix_orders_numeric_shards_before_concatenation(
     large = MIN_S3_MULTIPART_PART_SIZE + 1024
     contents = [
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_2.fastq.gz",
             "Size": large,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
             "Size": large,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_1.fastq.gz",
             "Size": large,
         },
@@ -368,11 +401,11 @@ def test_stage_ont_fastq_prefix_orders_numeric_shards_before_concatenation(
         if command[:2] == ["s3api", "upload-part-copy"]
     ]
     assert copy_sources == [
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_1.fastq.gz",
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_2.fastq.gz",
     ]
     assert staged_r1.endswith(".fastq.gz")
@@ -384,17 +417,17 @@ def test_stage_ont_fastq_prefix_bundles_small_shards_before_multipart_copy(
 ) -> None:
     contents = [
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
             "Size": 1024,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_1.fastq.gz",
             "Size": 1024,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_2.fastq.gz",
             "Size": 1024,
         },
@@ -411,11 +444,11 @@ def test_stage_ont_fastq_prefix_bundles_small_shards_before_multipart_copy(
     )
 
     original_copy_sources = {
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_1.fastq.gz",
-        "bucket/ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+        "bucket/ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
         "FLO-PRO114M_pass_barcode01_proto_acq_2.fastq.gz",
     }
     multipart_copy_sources = {
@@ -435,12 +468,12 @@ def test_stage_ont_fastq_prefix_rejects_mixed_flowcells_without_ont_flowcell_id(
 ) -> None:
     contents = [
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
             "Size": 1024,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114N_pass_barcode01_proto_acq_0.fastq.gz",
             "Size": 1024,
         },
@@ -454,12 +487,12 @@ def test_stage_ont_fastq_prefix_rejects_corrupt_or_incomplete_prefix(
 ) -> None:
     contents = [
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_0.fastq.gz",
             "Size": 0,
         },
         {
-            "Key": "ont/HG003/20260401_ONT_run.01/fastq_pass/barcode01/"
+            "Key": "ont/HG003/20000101_ONT_EXAMPLE.01/fastq_pass/barcode01/"
             "FLO-PRO114M_pass_barcode01_proto_acq_1.fastq.gz.incomplete",
             "Size": 1024,
         },

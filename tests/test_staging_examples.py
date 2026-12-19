@@ -10,9 +10,9 @@ import daylily_ec.stage_samples as module
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_ROOT = ROOT / "examples" / "staging"
-REFERENCE_ROOT = "s3://lsmc-dayoa-references-usw2/genomic_data/"
-CONTROL_DATA_ROOT = "s3://lsmc-dayoa-control-data-usw2/genomic_data/"
-SEQUENCING_ROOT = "s3://lsmc-ssf-sequencing-data/basecalls/"
+REFERENCE_ROOT = "s3://example-reference/genomic_data/"
+CONTROL_DATA_ROOT = "s3://example-control/genomic_data/"
+SEQUENCING_ROOT = "s3://example-sequencing/basecalls/"
 
 EXAMPLES = {
     "ilmn_solo": {
@@ -179,7 +179,7 @@ def test_staging_example_manifests_parse_and_validate_sidecars(
 
     parsed = module.load_manifest_rows(
         _manifest_path(example_name),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
     )
@@ -257,7 +257,7 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
 
     report, rows = module.precheck_manifest(
         _manifest_path(example_name),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
     )
@@ -266,7 +266,7 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
     samples_rows, units_rows, created_files, run_ids = module.process_samples(
         _manifest_path(example_name),
         _stage_paths(),
-        reference_s3_uri="s3://lsmc-dayoa-references-usw2",
+        reference_s3_uri="s3://example-reference",
         aws_env={},
         debug=False,
         rows=rows,
@@ -276,9 +276,9 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
     assert len(units_rows) == expected["rows"]
     assert run_ids
     assert samples_rows[0]["SAMPLEID"] == "HG003"
-    assert samples_rows[0]["SAMPLESOURCE"] == "blood"
+    assert all(row.sample.sample_source == "blood" for row in rows)
     assert samples_rows[0]["SAMPLECLASS"] == "research"
-    assert samples_rows[0]["BIOLOGICAL_SEX"] == "male"
+    assert all(row.sample.biological_sex == "male" for row in rows)
     assert samples_rows[0]["SAMPLE_TYPE"] == "gdna"
     assert samples_rows[0]["CONCORDANCE_CONTROL_PATH"].startswith(
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/"
@@ -294,6 +294,6 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
         ), f"{example_name} did not set {field}={value}"
 
     if example_name == "hybrid_ilmn_ont":
-        assert all(row["SAMPLEUSE"] == "posControl" for row in units_rows)
+        assert samples_rows[0]["SAMPLEUSE"] == "posControl"
         assert all(row["BWA_KMER"] == "na" for row in units_rows)
         assert all(row["DEEP_MODEL"] == "WGS" for row in units_rows)

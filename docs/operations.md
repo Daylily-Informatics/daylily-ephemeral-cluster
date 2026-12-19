@@ -1,260 +1,74 @@
-# Operations
+# Operate an existing cluster
 
-This is the day-2 runbook for current DayEC clusters.
-
-## Connect
-
-```bash
-dyec headnode connect \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
-```
-
-Expected on the headnode:
+Use the profile, region, cluster name and saved state from the original
+request. The examples use Bash. The short argument array carries the same
+cluster identity through the selected operations.
 
 ```bash
-whoami
-pwd
-command -v day-clone
-command -v tmux
+cluster_args=(
+  --profile "${AWS_PROFILE:?Select the owning profile}"
+  --region "${REGION:?Select the cluster region}"
+  --cluster "${CLUSTER:?Select the cluster}"
+)
 ```
 
-The supported user is `ubuntu` and the supported working directory is `/home/ubuntu`.
+## Identify state or open a shell
 
-## Re-run Headnode Configuration
+Choose the command that answers the question. The state command reads the
+stored creation attempt. Describe reports provider state. Connect opens a
+managed interactive session.
 
 ```bash
-dyec headnode configure \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
+dyec state show --state-file "${STATE_FILE:?Select the saved state}"
+dyec --json cluster describe "${cluster_args[@]}"
+dyec headnode connect "${cluster_args[@]}"
 ```
 
-Use this after a cluster exists but the DayEC headnode tools, catalog, or login shell need repair.
+Use the account selected for the recorded platform. For a standard DayOA
+headnode, work as `ubuntu` in a Bash login shell. Do not use a root session.
+If a requested repair requires headnode reconfiguration, use
+`dyec headnode configure` with the explicit cluster context and exact
+`--state-file`. That operation changes the headnode. Preserve any
+selected controller release and commit as a pair.
 
-## Inspect Cluster And Jobs
+## Inspect controllers or jobs
+
+These are one-time observations. The monitor accepts `--clusters` in the
+plural and can select more than one cluster in a region.
 
 ```bash
-dyec cluster list --profile "$AWS_PROFILE" --region "$REGION" --verbose
-dyec --json cluster describe --profile "$AWS_PROFILE" --region "$REGION" --cluster "$CLUSTER_NAME"
-dyec headnode jobs --profile "$AWS_PROFILE" --region "$REGION" --cluster "$CLUSTER_NAME"
+dyec cluster monitor --profile "$AWS_PROFILE" --region "$REGION" \
+  --clusters "$CLUSTER" --monitor-type controller --activity active
+dyec headnode jobs "${cluster_args[@]}"
 ```
 
-## Stage Sample Inputs
+For the outcome of one controller use [workflow status](monitoring_and_troubleshooting.md).
+A suspended controller still owns its underlying process. Suspending,
+stopping a workflow and canceling scheduled jobs have different effects.
+Each intervention requires the exact target and appropriate ownership.
 
-Use `samples stage` for sample-manifest workflows:
+## Keep one writer for each analysis
 
-```bash
-dyec samples stage "$ANALYSIS_SAMPLES" \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --reference-s3-uri "$REF_S3_URI" \
-  --control-data-s3-uri "$CONTROL_DATA_S3_URI" \
-  --stage-s3-uri "$STAGE_S3_URI" \
-  --config-dir "$STAGE_CFG_DIR"
-```
+A managed launch owns its session, attempt and analysis lock. Leave that
+ownership with the controller. For manual access, use the
+[analysis-root coordination contract](analysis_root_agent_locking.md).
+If a launch response is interrupted, use its session or existing continuation
+identity to determine the outcome before dispatching any further work.
 
-The helper writes local staged config files and prints a remote stage directory under `/fsx/staging/staged_external_sequencing_data/...`.
+## Account for work
 
-For catalog-driven sample launches:
+The cluster budget identifies infrastructure spend. A Slurm cost center
+identifies submitted work and must be active for the requesting user or
+group. Keep both with the launch. The cost center can have its own validity
+period. A change to a spending limit is a distinct action from a launch.
 
-```bash
-dyec samples run "$ANALYSIS_SAMPLES" \
-  --command-id complete_genomics_mgi_snv_concordance \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --reference-s3-uri "$REF_S3_URI" \
-  --control-data-s3-uri "$CONTROL_DATA_S3_URI" \
-  --stage-s3-uri "$STAGE_S3_URI" \
-  --analysis-id dayoa \
-  --executing-entity "${EXECUTING_ENTITY:-ubuntu}" \
-  --dry-run
-```
+Use CPU count, partition and the supported machine shape for job placement.
+This scheduler does not admit memory reservation flags such as `--mem`,
+`--mem-per-cpu` or `--mem-per-gpu`. Application memory settings remain part
+of the workflow's own configuration.
 
-The catalog pin for DayOA commands is `2.0.44`.
+## Preserve a result
 
-## Attach Run Folders
-
-Use run DRAs for raw run folders that should stay in S3 until read by the workflow:
-
-```bash
-dyec --json mounts create "s3://sequencer-run-bucket/runs/RUN123/" \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --platform ILMN \
-  --read-only \
-  --batch-import-metadata-on-create \
-  --auto-import NEW,CHANGED \
-  --wait \
-  --timeout-seconds 3600
-```
-
-Rules:
-
-- FSx API path is `/run_dir_mounts/<mount_id>/`.
-- Headnode path is `/fsx/run_dir_mounts/<mount_id>/`.
-- AutoExport is not configured by default.
-- Source prefixes and FSx paths must not overlap active DRAs.
-- Run mounts are input paths, not result paths.
-
-Verify on the headnode:
-
-```bash
-dyec --json mounts verify \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --mount-id RUN123
-```
-
-Detach when done:
-
-```bash
-dyec --json mounts delete \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --mount-id RUN123 \
-  --wait \
-  --timeout-seconds 3600
-```
-
-Deletion detaches the DRA with `DeleteDataInFileSystem=False`; it does not delete S3 objects.
-
-## Launch Workflows
-
-DYEC launch mechanics are manager-agnostic at the FSx boundary: the repository
-checkout and durable outputs must stay under
-`/fsx/analysis_results/<executing_entity>/<analysis_id>/`, then `dyec export`
-exports that whole analysis directory. DayOA catalog rows are Snakemake 7
-workflows; Nextflow, Snakemake 8, and future Cromwell/WDL repositories need
-manager-native commands and output paths. See
-[`pipeline_manager_launches.md`](pipeline_manager_launches.md).
-
-Sample-manifest workflow:
-
-```bash
-dyec workflow launch \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --stage-dir "/fsx/staging/staged_external_sequencing_data/remote_stage_<timestamp>" \
-  --analysis-id dayoa \
-  --executing-entity "${EXECUTING_ENTITY:-ubuntu}" \
-  --git-tag 2.0.44 \
-  --genome hg38_broad \
-  --target produce_alignstats
-```
-
-Run-folder workflow:
-
-```bash
-dyec workflow launch \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --run-context-file ./runs.tsv \
-  --analysis-id run-qc \
-  --executing-entity "${EXECUTING_ENTITY:-ubuntu}" \
-  --git-tag 2.0.44 \
-  --genome hg38_broad \
-  --jobs 5 \
-  --target produce_illumina_run_qc \
-  --snakemake-extra "--config run_context_file=config/runs.tsv"
-```
-
-The launcher creates `/home/ubuntu/daylily-runs/<session>/` with `launch.sh`, `tmux.log`, and `status.json`.
-
-For repo-native work that is not a catalog workflow command, clone the pinned repository on the headnode and then follow that repository's documented launch path:
-
-```bash
-day-clone --list
-day-clone --repository daylily-omics-analysis --destination "$ANALYSIS_ID" --git-tag 2.0.44 --executing-entity "$EXECUTING_ENTITY"
-day-clone -d "$ANALYSIS_ID" -t 2.0.44
-```
-
-`-t` is the short form of `--git-tag`; `-d` is required and is the short form of `--destination`. The clone target is `/fsx/analysis_results/<executing_entity>/<analysis_id>/<relative_path>`.
-
-## Monitor
-
-```bash
-dyec --json workflow status \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --session <session>
-
-dyec workflow logs \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --session <session> \
-  --lines 100
-```
-
-Inside the headnode shell:
-
-```bash
-tmux ls
-tmux attach -t <session>
-squeue
-```
-
-## Export Results
-
-Export is a separate output DRA flow. It does not write back through the reference DRA or run-input DRA. It attaches a temporary DRA directly to one completed analysis directory.
-
-From the operator machine:
-
-```bash
-dyec export \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --source-path "/fsx/analysis_results/$EXECUTING_ENTITY/$ANALYSIS_ID" \
-  --destination-s3-uri "$EXPORT_S3_URI" \
-  --output-dir "$EXPORT_DIR"
-```
-
-Verify:
-
-```bash
-cat "$EXPORT_DIR/fsx_export.yaml"
-```
-
-Success means `status: success`, `task_lifecycle: SUCCEEDED`, `detached: true`,
-`delete_data_in_file_system: false`, a completed FSx export task id, and an
-explicit `fsx_root` to `s3_root` mapping. The destination must be an explicit S3
-URI ending in `<executing_entity>/<analysis_id>/`.
-
-For DayOA commands with catalog `artifact_registration` enabled, pass
-`--artifact-registration-command-id`, `--dewey-url`, and `--dewey-token-env`.
-DYEC then loads the exported DayOA evidence manifest, maps selected relative
-paths to S3 URIs through `fsx_export.yaml`, posts to Dewey, and writes
-`dewey_registration_receipt.json`. Missing policy, manifest, Dewey URL, token,
-or invalid Dewey response is a hard failure.
-
-Use the command catalog's `test_data_profile.source_mount_mode` before launch:
-`default_mounted` data should already be visible through the cluster's default
-reference/control-data DRAs; `run_dra_required` data must have a `runs.tsv`
-`SOURCE_S3_URI` and `MOUNT_ID` and a verified `/fsx/run_dir_mounts/<MOUNT_ID>/`
-projection; `none` commands should not receive sample or run-source inputs.
-
-## Delete
-
-```bash
-dyec delete --dry-run \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
-
-dyec delete \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
-```
-
-Use `--yes` only after the exact delete has already been approved.
+Follow the cluster's [recorded storage mode](s3_bucket_lifecycle.md). Preserve
+the exact native workflow outcome, storage receipt and any separate delivery
+record. Historical and mirrored storage require different retirement steps.

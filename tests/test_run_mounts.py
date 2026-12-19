@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.cli_assertions import cli_text, command_options
+
 import json
 from typing import Any
 
@@ -135,6 +137,14 @@ def test_mount_id_s3_and_path_normalization() -> None:
         run_mounts.headnode_path_from_file_system_path("/run_dir_mounts/RUN123/")
         == "/fsx/run_dir_mounts/RUN123/"
     )
+    assert run_mounts.normalize_file_system_path(
+        None,
+        mount_id="sentieon-genomics-202503.04",
+        purpose=run_mounts.MOUNT_PURPOSE_RUNTIME_ASSET,
+    ) == "/reference_asset_mounts/sentieon-genomics-202503.04/"
+    assert run_mounts.headnode_path_from_file_system_path(
+        "/reference_asset_mounts/sentieon-genomics-202503.04/"
+    ) == "/fsx/reference_asset_mounts/sentieon-genomics-202503.04/"
     assert run_mounts.headnode_path_from_file_system_path("/data/") == "/fsx/data/"
     with pytest.raises(run_mounts.RunMountError, match="/fsx headnode prefix"):
         run_mounts.normalize_file_system_path("/fsx/run_dir_mounts/RUN123/", mount_id="RUN123")
@@ -154,6 +164,83 @@ def test_overlap_detection_rejects_active_fsx_and_s3_prefixes() -> None:
             [_association()],
             file_system_path="/run_dir_mounts/other/",
             source_s3_uri="s3://bucket/RUN124/sub/",
+        )
+
+
+def test_create_run_mount_reuses_existing_parent_dra_for_child_s3_prefix(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient(
+        [
+            _association(
+                association_id="dra-existing",
+                file_system_path="/run_dir_mounts/RUN124/",
+                s3_uri="s3://bucket/RUN124/",
+            )
+        ]
+    )
+
+    record = run_mounts.create_run_mount(
+        run_mounts.CreateRunMountRequest(
+            cluster_name="cluster-a",
+            fsx_file_system_id="fs-123",
+            region="us-west-2",
+            profile="daylily",
+            source_s3_uri="s3://bucket/RUN124/subdir/",
+            mount_id="RUN124-subdir",
+            run_id="RUN124-subdir",
+            platform="ILMN",
+            wait=False,
+            tags={"Name": "RUN124-subdir"},
+        ),
+        fsx_client=fake,
+    )
+
+    assert fake.created_params is None
+    assert record.reused_existing_mount is True
+    assert record.association_id == "dra-existing"
+    assert record.file_system_path == "/run_dir_mounts/RUN124/subdir/"
+    assert record.headnode_path == "/fsx/run_dir_mounts/RUN124/subdir/"
+    payload = record.to_output_payload()
+    assert payload["reused_existing_mount"] is True
+    assert payload["usable_headnode_path"] == "/fsx/run_dir_mounts/RUN124/subdir/"
+    assert payload["association_headnode_path"] == "/fsx/run_dir_mounts/RUN124/"
+    assert "Requested mount overlaps an existing active FSx data repository association" in (
+        payload["message"]
+    )
+
+
+def test_create_run_mount_rejects_path_overlap_when_existing_s3_does_not_cover_request(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient(
+        [
+            _association(
+                association_id="dra-existing",
+                file_system_path="/run_dir_mounts/RUN124/",
+                s3_uri="s3://bucket/RUN124/",
+            )
+        ]
+    )
+
+    with pytest.raises(run_mounts.RunMountError, match="does not contain requested S3 prefix"):
+        run_mounts.create_run_mount(
+            run_mounts.CreateRunMountRequest(
+                cluster_name="cluster-a",
+                fsx_file_system_id="fs-123",
+                region="us-west-2",
+                profile="daylily",
+                source_s3_uri="s3://other-bucket/RUN124/subdir/",
+                mount_id="RUN124-subdir",
+                run_id="RUN124-subdir",
+                platform="ILMN",
+                file_system_path="/run_dir_mounts/RUN124/subdir/",
+                wait=False,
+                tags={"Name": "RUN124-subdir"},
+            ),
+            fsx_client=fake,
         )
 
 
@@ -177,13 +264,71 @@ def test_auto_export_rejected_without_admin_override() -> None:
     ) == ["NEW"]
 
 
-def test_atlas_rw_marker_candidates_exclude_bucket_root() -> None:
-    assert run_mounts.atlas_rw_marker_candidates("s3://bucket/derived/validation/run/") == [
-        ("bucket", "derived/validation/run/.atlas_rw"),
-        ("bucket", "derived/validation/.atlas_rw"),
-        ("bucket", "derived/.atlas_rw"),
+def test_run_dir_mount_policy_forbids_writeback_under_run_mounts() -> None:
+    with pytest.raises(run_mounts.RunMountError, match="always read-only"):
+        run_mounts.enforce_run_mount_readonly_policy(
+            file_system_path="/run_dir_mounts/RUN123/",
+            read_only=False,
+            auto_export_events=[],
+        )
+    with pytest.raises(run_mounts.RunMountError, match="AutoExport"):
+        run_mounts.enforce_run_mount_readonly_policy(
+            file_system_path="/run_dir_mounts/RUN123/",
+            read_only=True,
+            auto_export_events=["NEW"],
+        )
+    run_mounts.enforce_run_mount_readonly_policy(
+        file_system_path="/run_dir_mounts/RUN123/",
+        read_only=True,
+        auto_export_events=[],
+    )
+    run_mounts.enforce_run_mount_readonly_policy(
+        file_system_path="/writeback/RUN123/",
+        read_only=False,
+        auto_export_events=["NEW"],
+    )
+
+
+def test_import_mount_purposes_are_always_readonly() -> None:
+    for purpose in (
+        run_mounts.MOUNT_PURPOSE_RUN,
+        run_mounts.MOUNT_PURPOSE_REFERENCE,
+        run_mounts.MOUNT_PURPOSE_RUNTIME_ASSET,
+        run_mounts.MOUNT_PURPOSE_CONTROL_DATA,
+        run_mounts.MOUNT_PURPOSE_STAGING,
+    ):
+        run_mounts.enforce_import_mount_readonly_policy(
+            purpose=purpose,
+            read_only=True,
+            auto_export_events=[],
+        )
+        with pytest.raises(run_mounts.RunMountError, match="import-only"):
+            run_mounts.enforce_import_mount_readonly_policy(
+                purpose=purpose,
+                read_only=False,
+                auto_export_events=[],
+            )
+        with pytest.raises(run_mounts.RunMountError, match="AutoExport"):
+            run_mounts.enforce_import_mount_readonly_policy(
+                purpose=purpose,
+                read_only=True,
+                auto_export_events=["NEW"],
+            )
+
+    run_mounts.enforce_import_mount_readonly_policy(
+        purpose=run_mounts.MOUNT_PURPOSE_CUSTOM,
+        read_only=False,
+        auto_export_events=["NEW"],
+    )
+
+
+def test_writeback_marker_candidates_exclude_bucket_root() -> None:
+    assert run_mounts.writeback_marker_candidates("s3://bucket/derived/validation/run/") == [
+        ("bucket", "derived/validation/run/.dyec_rw"),
+        ("bucket", "derived/validation/.dyec_rw"),
+        ("bucket", "derived/.dyec_rw"),
     ]
-    assert run_mounts.atlas_rw_marker_candidates("s3://bucket/") == []
+    assert run_mounts.writeback_marker_candidates("s3://bucket/") == []
 
 
 def test_verification_script_avoids_heredoc() -> None:
@@ -207,7 +352,7 @@ def test_create_describe_list_delete_run_mount_records(tmp_path, monkeypatch) ->
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
             source_s3_uri="s3://bucket/runs/RUN123",
             mount_id="RUN123",
             run_id="RUN123",
@@ -229,7 +374,7 @@ def test_create_describe_list_delete_run_mount_records(tmp_path, monkeypatch) ->
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
     )
     assert [item.mount_id for item in listed] == ["RUN123"]
@@ -240,7 +385,7 @@ def test_create_describe_list_delete_run_mount_records(tmp_path, monkeypatch) ->
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
     )
     assert described.association_id == "dra-created"
@@ -251,7 +396,7 @@ def test_create_describe_list_delete_run_mount_records(tmp_path, monkeypatch) ->
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         wait=False,
         timeout_seconds=1,
         fsx_client=fake,
@@ -260,18 +405,169 @@ def test_create_describe_list_delete_run_mount_records(tmp_path, monkeypatch) ->
     assert deleted.lifecycle == "DELETING"
 
 
-def test_create_readwrite_mount_requires_atlas_rw_marker(tmp_path, monkeypatch) -> None:
+def test_create_run_mount_omits_empty_tags_from_fsx_payload(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient()
+
+    run_mounts.create_run_mount(
+        run_mounts.CreateRunMountRequest(
+            cluster_name="cluster-a",
+            fsx_file_system_id="fs-123",
+            region="us-west-2",
+            profile="daylily",
+            source_s3_uri="s3://bucket/runs/RUN123",
+            mount_id="RUN123",
+            run_id="RUN123",
+            platform="ILMN",
+            wait=False,
+        ),
+        fsx_client=fake,
+    )
+
+    assert fake.created_params is not None
+    assert "Tags" not in fake.created_params
+
+
+def test_create_readwrite_mount_requires_writeback_marker(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     fake = FakeFsxClient()
     fake_s3 = FakeS3Client()
 
-    with pytest.raises(run_mounts.RunMountError, match="no .atlas_rw marker"):
+    with pytest.raises(run_mounts.RunMountError, match="no .dyec_rw marker"):
         run_mounts.create_run_mount(
             run_mounts.CreateRunMountRequest(
                 cluster_name="cluster-a",
                 fsx_file_system_id="fs-123",
                 region="us-west-2",
-                profile="lsmc",
+                profile="daylily",
+                source_s3_uri="s3://bucket/derived/validation/run",
+                mount_id="RUN123",
+                run_id="RUN123",
+                platform="ILMN",
+                read_only=False,
+                allow_writeback_admin=True,
+                auto_export_events=["NEW", "CHANGED"],
+                purpose=run_mounts.MOUNT_PURPOSE_CUSTOM,
+                file_system_path="/writeback/RUN123/",
+                wait=False,
+            ),
+            fsx_client=fake,
+            s3_client=fake_s3,
+        )
+
+    assert fake.created_params is None
+
+
+def test_create_readwrite_mount_accepts_atlas_rw_ancestor_marker(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient()
+    fake_s3 = FakeS3Client(markers={"s3://bucket/derived/.dyec_rw"})
+
+    record = run_mounts.create_run_mount(
+        run_mounts.CreateRunMountRequest(
+            cluster_name="cluster-a",
+            fsx_file_system_id="fs-123",
+            region="us-west-2",
+            profile="daylily",
+            source_s3_uri="s3://bucket/derived/validation/run",
+            mount_id="RUN123",
+            run_id="RUN123",
+            platform="ILMN",
+            read_only=False,
+            allow_writeback_admin=True,
+            auto_export_events=["NEW", "CHANGED"],
+            purpose=run_mounts.MOUNT_PURPOSE_CUSTOM,
+            file_system_path="/writeback/RUN123/",
+            wait=False,
+        ),
+        fsx_client=fake,
+        s3_client=fake_s3,
+    )
+
+    assert fake.created_params is not None
+    assert fake.created_params["S3"]["AutoExportPolicy"] == {"Events": ["NEW", "CHANGED"]}
+    assert fake_s3.head_requests[-1] == "s3://bucket/derived/.dyec_rw"
+    assert record.read_only is False
+    assert "s3://bucket/derived/.dyec_rw" in record.warnings[0]
+
+
+def test_create_run_mount_rejects_run_dir_writeback_before_marker_lookup(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient()
+    fake_s3 = FakeS3Client(markers={"s3://bucket/derived/.dyec_rw"})
+
+    with pytest.raises(run_mounts.RunMountError, match="always read-only"):
+        run_mounts.create_run_mount(
+            run_mounts.CreateRunMountRequest(
+                cluster_name="cluster-a",
+                fsx_file_system_id="fs-123",
+                region="us-west-2",
+                profile="daylily",
+                source_s3_uri="s3://bucket/derived/validation/run",
+                mount_id="RUN123",
+                run_id="RUN123",
+                platform="ILMN",
+                read_only=False,
+                allow_writeback_admin=True,
+                auto_export_events=[],
+                wait=False,
+            ),
+            fsx_client=fake,
+            s3_client=fake_s3,
+        )
+
+    assert fake.created_params is None
+    assert fake_s3.head_requests == []
+
+
+def test_create_run_mount_rejects_reference_writeback_before_marker_lookup(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient()
+    fake_s3 = FakeS3Client(markers={"s3://bucket/references/.dyec_rw"})
+
+    with pytest.raises(run_mounts.RunMountError, match="import-only"):
+        run_mounts.create_run_mount(
+            run_mounts.CreateRunMountRequest(
+                cluster_name="cluster-a",
+                fsx_file_system_id="fs-123",
+                region="us-west-2",
+                profile="daylily",
+                source_s3_uri="s3://bucket/references/hg38",
+                mount_id="hg38",
+                run_id="hg38",
+                platform="OTHER",
+                purpose=run_mounts.MOUNT_PURPOSE_REFERENCE,
+                read_only=False,
+                allow_writeback_admin=True,
+                auto_export_events=[],
+                wait=False,
+            ),
+            fsx_client=fake,
+            s3_client=fake_s3,
+        )
+
+    assert fake.created_params is None
+    assert fake_s3.head_requests == []
+
+
+def test_create_run_mount_rejects_run_dir_autoexport_before_create(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    fake = FakeFsxClient()
+    fake_s3 = FakeS3Client(markers={"s3://bucket/derived/.dyec_rw"})
+
+    with pytest.raises(run_mounts.RunMountError, match="AutoExport"):
+        run_mounts.create_run_mount(
+            run_mounts.CreateRunMountRequest(
+                cluster_name="cluster-a",
+                fsx_file_system_id="fs-123",
+                region="us-west-2",
+                profile="daylily",
                 source_s3_uri="s3://bucket/derived/validation/run",
                 mount_id="RUN123",
                 run_id="RUN123",
@@ -286,37 +582,7 @@ def test_create_readwrite_mount_requires_atlas_rw_marker(tmp_path, monkeypatch) 
         )
 
     assert fake.created_params is None
-
-
-def test_create_readwrite_mount_accepts_atlas_rw_ancestor_marker(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    fake = FakeFsxClient()
-    fake_s3 = FakeS3Client(markers={"s3://bucket/derived/.atlas_rw"})
-
-    record = run_mounts.create_run_mount(
-        run_mounts.CreateRunMountRequest(
-            cluster_name="cluster-a",
-            fsx_file_system_id="fs-123",
-            region="us-west-2",
-            profile="lsmc",
-            source_s3_uri="s3://bucket/derived/validation/run",
-            mount_id="RUN123",
-            run_id="RUN123",
-            platform="ILMN",
-            read_only=False,
-            allow_writeback_admin=True,
-            auto_export_events=["NEW", "CHANGED"],
-            wait=False,
-        ),
-        fsx_client=fake,
-        s3_client=fake_s3,
-    )
-
-    assert fake.created_params is not None
-    assert fake.created_params["S3"]["AutoExportPolicy"] == {"Events": ["NEW", "CHANGED"]}
-    assert fake_s3.head_requests[-1] == "s3://bucket/derived/.atlas_rw"
-    assert record.read_only is False
-    assert "s3://bucket/derived/.atlas_rw" in record.warnings[0]
+    assert fake_s3.head_requests == []
 
 
 def test_delete_run_mount_handles_sparse_deleted_association(tmp_path, monkeypatch) -> None:
@@ -335,7 +601,7 @@ def test_delete_run_mount_handles_sparse_deleted_association(tmp_path, monkeypat
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         wait=False,
         timeout_seconds=1,
         fsx_client=fake,
@@ -356,7 +622,7 @@ def test_create_staging_mount_accepts_staging_platform(tmp_path, monkeypatch) ->
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
             source_s3_uri="s3://stage-bucket/remote_stage_1",
             mount_id="remote_stage_1",
             run_id="remote_stage_1",
@@ -408,7 +674,7 @@ def test_list_mounts_skips_only_static_references_root(tmp_path, monkeypatch) ->
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
     )
 
@@ -433,7 +699,7 @@ def test_describe_static_role_root_by_association_id_is_not_managed_mount() -> N
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
             fsx_client=fake,
         )
 
@@ -449,7 +715,7 @@ def test_create_run_mount_rejects_legacy_fsx_before_create() -> None:
                 cluster_name="cluster-a",
                 fsx_file_system_id="fs-123",
                 region="us-west-2",
-                profile="lsmc",
+                profile="daylily",
                 source_s3_uri="s3://bucket/runs/RUN123",
                 mount_id="RUN123",
                 wait=False,
@@ -479,7 +745,7 @@ def test_create_run_mount_rejects_dra_incompatible_filesystems(
                 cluster_name="cluster-a",
                 fsx_file_system_id="fs-123",
                 region="us-west-2",
-                profile="lsmc",
+                profile="daylily",
                 source_s3_uri="s3://bucket/runs/RUN123",
                 mount_id="RUN123",
                 wait=False,
@@ -514,7 +780,7 @@ def test_describe_mount_id_is_aws_authoritative(tmp_path, monkeypatch) -> None:
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
     )
     assert listed == []
@@ -526,7 +792,7 @@ def test_describe_mount_id_is_aws_authoritative(tmp_path, monkeypatch) -> None:
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
             fsx_client=fake,
         )
 
@@ -539,7 +805,7 @@ def test_list_run_mounts_reports_missing_local_projection(tmp_path, monkeypatch)
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
     )
 
@@ -572,7 +838,7 @@ def test_verify_run_mount_accepts_association_id(monkeypatch) -> None:
         cluster_name="cluster-a",
         fsx_file_system_id="fs-123",
         region="us-west-2",
-        profile="lsmc",
+        profile="daylily",
         fsx_client=fake,
         headnode_resolver=resolver,
         shell_runner=runner,
@@ -593,7 +859,7 @@ def test_verify_run_mount_rejects_non_headnode_scope() -> None:
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
             fsx_client=fake,
             scope="compute",
         )
@@ -607,7 +873,7 @@ def test_verify_run_mount_requires_exactly_one_identifier() -> None:
             cluster_name="cluster-a",
             fsx_file_system_id="fs-123",
             region="us-west-2",
-            profile="lsmc",
+            profile="daylily",
         )
 
 
@@ -648,7 +914,7 @@ def test_mounts_create_cli_emits_stable_json(monkeypatch) -> None:
             "--region",
             "us-west-2",
             "--profile",
-            "lsmc",
+            "daylily",
         ],
     )
 
@@ -765,12 +1031,12 @@ def test_mounts_create_cli_rejects_s3_uri_option() -> None:
             "--region",
             "us-west-2",
             "--profile",
-            "lsmc",
+            "daylily",
         ],
     )
 
     assert result.exit_code != 0
-    assert "--s3-uri" in result.stderr
+    assert "--s3-uri" in cli_text(result)
 
 
 def test_mounts_verify_cli_accepts_association_id_json(monkeypatch) -> None:
@@ -799,7 +1065,7 @@ def test_mounts_verify_cli_accepts_association_id_json(monkeypatch) -> None:
             "--region",
             "us-west-2",
             "--profile",
-            "lsmc",
+            "daylily",
         ],
     )
 

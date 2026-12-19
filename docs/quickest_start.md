@@ -1,230 +1,92 @@
-# Quickest Start
+# Inspect the checkout and prepare a cluster
 
-This is the current public-safe operator path. It uses the DRA-backed FSx model, explicit config, SSM headnode access as `ubuntu`, catalog-backed DayOA commands, and explicit export receipts.
+Use [DYEC 26.0.0 with DayOA 24.0.0](../CONTRIBUTING.md#prepare-a-paired-release).
+Preflight reads your AWS configuration and account. The final section
+creates billable resources. For an existing cluster, use its saved state
+and go to [operations](operations.md).
 
-## 1. Activate The Checkout
+## 1. Inspect the local source
+
+Activate the [checkout environment](DAY_EC_ENVIRONMENT.md). The version
+command reports the installed build.
 
 ```bash
-cd /path/to/daylily-ephemeral-cluster
-source ./activate
-dyec --json version
+cd "${DYEC_CHECKOUT:?Set DYEC_CHECKOUT to the checkout root}"
+source "$DYEC_CHECKOUT/activate"
 dyec --help
-dyec runtime status
-dyec info
-aws --version
-pcluster version
-session-manager-plugin
+dyec --json version
 ```
 
-Expected:
+Read the [catalog source](../config/daylily_pipeline_command_catalog.yaml)
+for the three development commands. Each requires a site configuration.
 
-- `dyec` and `daylily-ec` resolve to the same CLI
-- runtime backend is `day-ec-conda`
-- `aws`, `pcluster`, and `session-manager-plugin` are available
-- missing dependencies fail clearly instead of being guessed
+## 2. Choose a command
 
-## 2. Set Variables
+Set `DYEC_VERSION` to the exact release you intend to use. Pick a command ID
+from the catalog for that build.
 
 ```bash
-export AWS_PROFILE=<non-default-profile>
-export REGION=us-west-2
-export REGION_AZ=us-west-2d
-export CLUSTER_NAME=<cluster-name>
-export DAY_EX_CFG="$HOME/.config/daylily/daylily_ephemeral_cluster.yaml"
-export REF_S3_URI=s3://<reference-bucket>
-export CONTROL_DATA_S3_URI=s3://<control-data-bucket>
-export STAGE_S3_URI=s3://<staging-bucket>/<prefix>
-export ANALYSIS_RESULTS_S3_URI=s3://<analysis-results-bucket>/<prefix>
-export EXECUTING_ENTITY=ubuntu
-export ANALYSIS_ID=<analysis-id>
-export ANALYSIS_SAMPLES=./analysis_samples.tsv
-export STAGE_CFG_DIR="$PWD/tmp-stage-config/$CLUSTER_NAME"
-export EXPORT_DIR="$PWD/tmp-export/$ANALYSIS_ID"
-export EXPORT_S3_URI="$ANALYSIS_RESULTS_S3_URI/$EXECUTING_ENTITY/$ANALYSIS_ID/"
+dyec --json catalog list --dyec-version "${DYEC_VERSION:?Select a release}"
 ```
 
-Sanity checks:
+With the selected ID, inspect its input, platform, source and runtime
+requirements before choosing a cluster.
 
 ```bash
-aws sts get-caller-identity --profile "$AWS_PROFILE"
-aws s3 ls "$REF_S3_URI" --profile "$AWS_PROFILE" --region "$REGION"
-dyec --json repositories commands
+dyec --json catalog show "${COMMAND_ID:?Select a listed command}" \
+  --dyec-version "$DYEC_VERSION"
 ```
 
-## 3. Preflight
+A release can contain commands with different assessment histories. Use the
+selected row's actual requirements. An unreleased checkout carries no public
+qualification simply because it contains a catalog.
+
+## 3. Select the infrastructure
+
+Complete [AWS setup](aws_setup.md). Set the following shell variables to
+your approved values. These examples use Bash arrays so preflight and
+creation share the same site inputs.
+
+| Variable | Value |
+| --- | --- |
+| `AWS_PROFILE` | Named profile for the intended account |
+| `REGION_AZ` | Availability zone for the chosen subnets |
+| `REGION` | AWS region for subsequent cluster operations |
+| `CLUSTER_CONFIG` | Absolute path to your populated cluster YAML |
+| `SEQUENCING_URI` | Full regional S3 prefix for read-only inputs |
+| `CLUSTER_TYPE` | Template family supported by the requested workload |
 
 ```bash
-dyec preflight \
-  --profile "$AWS_PROFILE" \
-  --region-az "$REGION_AZ" \
-  --config "$DAY_EX_CFG"
+site_args=(
+  --profile "${AWS_PROFILE:?Select an AWS profile}"
+  --region-az "${REGION_AZ:?Select an availability zone}"
+  --config "${CLUSTER_CONFIG:?Supply a site configuration}"
+  --sequencing-data-s3-uri "${SEQUENCING_URI:?Supply an input prefix}"
+)
+dyec preflight "${site_args[@]}"
 ```
 
-Preflight checks identity, IAM, quotas, repository catalog validity, bucket access, network resources, and rendered cluster demand. Treat failures as contract gaps to fix explicitly.
+If preflight fails, correct the reported site input, permission or capacity
+issue. Keep the same target when resolving that failure.
 
-## 4. Create
+## 4. Create a cluster when authorized
+
+This example leaves the recurring heartbeat and FSx node observations off.
+The command normally enables a heartbeat and observes node health. Choose
+those policies deliberately. The example assumes the requested Slurm
+accounting service already exists in the region.
 
 ```bash
-dyec create \
-  --profile "$AWS_PROFILE" \
-  --region-az "$REGION_AZ" \
-  --config "$DAY_EX_CFG"
+dyec create "${site_args[@]}" \
+  --cluster-type "${CLUSTER_TYPE:?Select a compatible template}" \
+  --heartbeat off --fsx-node-health-mode disabled
 ```
 
-Wait for the CLI to return successfully. The cluster is not DayEC-ready just because ParallelCluster reports that infrastructure exists.
+The definitive result comes from `dyec create` after its post-create steps,
+including the requested accounting setup. A provider stack can be complete
+while DYEC is still provisioning. On failure, keep the recorded state and
+recovery result. A base cluster can remain billable.
 
-Sanity checks:
-
-```bash
-dyec cluster list --profile "$AWS_PROFILE" --region "$REGION" --verbose
-
-dyec headnode connect \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
-```
-
-On the headnode:
-
-```bash
-exec bash -l
-whoami
-pwd
-command -v day-clone
-day-clone --list
-command -v tmux
-command -v squeue
-exit
-```
-
-Expected user is `ubuntu` and the login shell starts in `/home/ubuntu`. `day-clone --list` must print the repository rows and clone syntax from the headnode catalog.
-
-## 5. Sample-Manifest Analysis
-
-Use this path when inputs are represented by `analysis_samples.tsv`. `dyec samples run` is the preferred command because it stages manifests, validates the catalog command, launches the workflow, and can trigger export.
-
-```bash
-dyec samples run "$ANALYSIS_SAMPLES" \
-  --command-id illumina_snv_alignstats \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --reference-s3-uri "$REF_S3_URI" \
-  --control-data-s3-uri "$CONTROL_DATA_S3_URI" \
-  --stage-s3-uri "$STAGE_S3_URI" \
-  --config-dir "$STAGE_CFG_DIR" \
-  --analysis-id "$ANALYSIS_ID" \
-  --executing-entity "$EXECUTING_ENTITY" \
-  --export-destination-s3-uri "$EXPORT_S3_URI" \
-  --export-trigger on-success \
-  --dry-run
-```
-
-Remove `--dry-run` only after the rendered command, staging paths, export destination, and cluster state are correct.
-
-## 6. Run-Folder Analysis
-
-Use this path when raw run directories should stay in S3 and be read through an ephemeral run DRA. Run mounts can legitimately spend many minutes in `CREATING`, especially for large run directories; use a timeout comfortably above 30 minutes when the CLI supports one.
-
-```bash
-dyec --json mounts create "s3://<sequencing-run-bucket>/<run-prefix>/" \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --platform ILMN \
-  --read-only \
-  --wait \
-  --timeout-seconds 3600
-
-dyec --json mounts verify \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --mount-id <mount_id>
-```
-
-Create a local `runs.tsv` with explicit `SOURCE_S3_URI`, `MOUNT_ID`, and platform values, then launch a catalog run-analysis command:
-
-```bash
-dyec workflow launch \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --repository daylily-omics-analysis \
-  --git-tag 2.0.44 \
-  --run-context-file ./runs.tsv \
-  --analysis-id run-qc \
-  --executing-entity "$EXECUTING_ENTITY" \
-  --genome hg38_broad \
-  --jobs 5 \
-  --target produce_illumina_run_qc \
-  --snakemake-extra "--config run_context_file=config/runs.tsv"
-```
-
-## 7. Monitor
-
-```bash
-dyec --json workflow status \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --session <session>
-
-dyec workflow logs \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --session <session> \
-  --lines 50
-```
-
-Read-only headnode checks are acceptable:
-
-```bash
-dyec headnode jobs --profile "$AWS_PROFILE" --region "$REGION" --cluster "$CLUSTER_NAME"
-```
-
-Do not cancel, requeue, drain, resume, or restart Slurm components without separate approval for that exact action.
-
-## 8. Export Completed Analysis Directory
-
-Export directly from the completed analysis directory on FSx:
-
-```bash
-dyec export \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --source-path "/fsx/analysis_results/$EXECUTING_ENTITY/$ANALYSIS_ID" \
-  --destination-s3-uri "$EXPORT_S3_URI" \
-  --output-dir "$EXPORT_DIR"
-
-cat "$EXPORT_DIR/fsx_export.yaml"
-```
-
-Expected receipt values:
-
-- `status: success`
-- `detached: true`
-- `delete_data_in_file_system: false`
-- `source_path: /analysis_results/<executing_entity>/<analysis_id>/`
-- `destination_s3_uri` ending in `<executing_entity>/<analysis_id>/`
-- `fsx_root: /fsx/analysis_results/<executing_entity>/<analysis_id>/`
-- `s3_root: s3://.../<executing_entity>/<analysis_id>/`
-- `dayoa_analysis_root` under `fsx_root` when exporting DayOA
-- `dayoa_s3_root` under `s3_root` when exporting DayOA
-
-For catalog commands with an explicit `artifact_registration` policy, Dewey registration is a DYEC export concern. Pass `--artifact-registration-command-id`, `--dewey-url`, and `--dewey-token-env` with the export or auto-export launch. DayOA does not receive Dewey or QEO configuration.
-
-## 9. Delete
-
-Delete only after export verification. The live delete is destructive:
-
-```bash
-dyec delete --dry-run \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME"
-```
-
-Run the non-dry-run delete only after a separate explicit approval for that exact cluster deletion.
+On success, retain the cluster name, region, saved state file and storage
+bindings. Use them to [access the headnode](operations.md) or
+[prepare a catalog run](pipeline_manager_launches.md).

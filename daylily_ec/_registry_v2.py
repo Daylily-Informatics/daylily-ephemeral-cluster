@@ -1,4 +1,4 @@
-"""Explicit cli-core-yo v2 registration helpers for daylily-ec."""
+"""Explicit cli-core-yo v2 registration helpers for dyec."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from typing import Any, Callable, Sequence, Tuple
 
 from cli_core_yo.registry import CommandRegistry
 from cli_core_yo.spec import CommandPolicy
+
+from daylily_ec.cli_context import contextualize_callback
 
 DAYLILY_EC_RUNTIME_TAG = "daylily-ec-runtime"
 
@@ -79,10 +81,11 @@ def register_group_commands(
     else:
         registry.add_group(group_path, help_text=group_help)
     for name, callback, policy in commands:
+        resolved_callback = contextualize_callback(callback)
         registry.add_command(
             group_path,
             name,
-            callback,
+            resolved_callback,
             help_text=help_text(callback),
             policy=policy,
         )
@@ -95,10 +98,42 @@ def register_root_command(
     policy: CommandPolicy,
 ) -> None:
     """Register a root-level command callback."""
+    resolved_callback = contextualize_callback(callback)
     registry.add_command(
         None,
         name,
-        callback,
+        resolved_callback,
         help_text=help_text(callback),
         policy=policy,
     )
+
+
+def alphabetize_registry(registry: CommandRegistry) -> None:
+    """Order every visible command level alphabetically before the registry freezes.
+
+    ``cli-core-yo`` renders help from node ``order`` rather than dictionary
+    insertion order.  Keep this narrow compatibility boundary explicit: a
+    changed registry structure must fail at startup instead of quietly leaving
+    a partially unsorted operator interface.
+    """
+    if registry.is_frozen:
+        raise RuntimeError("Cannot alphabetize a frozen command registry.")
+    roots = getattr(registry, "_roots", None)
+    if not isinstance(roots, dict):
+        raise RuntimeError("cli-core-yo registry does not expose a command-node mapping.")
+
+    def _order_siblings(nodes: dict[str, Any]) -> None:
+        ordered_nodes = sorted(
+            nodes.values(),
+            key=lambda node: (str(getattr(node, "name", "")).casefold(), str(getattr(node, "name", ""))),
+        )
+        for order, node in enumerate(ordered_nodes, start=1):
+            if not isinstance(getattr(node, "name", None), str) or not hasattr(node, "order"):
+                raise RuntimeError("cli-core-yo registry node is missing name/order fields.")
+            node.order = order
+            children = getattr(node, "children", None)
+            if not isinstance(children, dict):
+                raise RuntimeError("cli-core-yo registry node is missing a child-node mapping.")
+            _order_siblings(children)
+
+    _order_siblings(roots)

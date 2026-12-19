@@ -1,131 +1,72 @@
-# AWS Setup
+# What must the site provide?
 
-This is the account and operator prerequisite guide for current DayEC.
+Start with the [cluster configuration template](../config/daylily_ephemeral_cluster_template.yaml).
+Keep a populated site copy outside version control and pass its absolute path
+with `--config`. Cluster values are under `ephemeral_cluster.config`.
+A template describes fields and structure. It grants no access.
 
-## Profile And Region
+## Map the request to site resources
 
-Use an explicit named profile and region:
+| Site input | How DYEC uses it |
+| --- | --- |
+| Named AWS profile, region and availability zone | Select the intended identity and the location of cluster resources |
+| Cluster name, template family, subnets and compute settings | Render the registered ParallelCluster template and calculate demand |
+| Headnode and compute access | Start instances, mount shared storage and establish managed sessions |
+| `reference_s3_uri` | Expose the reference and runtime assets needed by the chosen command |
+| `sequencing_data_s3_uri` or `--sequencing-data-s3-uri` | Bind one explicit read-only root in the cluster region |
+| Results bucket and `analysis_results_sync_mode` | Bind the cluster's writable results prefix and choose event direction |
+| Cluster budget, approved cost center and authorized users | Associate infrastructure spend and job submissions with the correct owners |
+| Code access, images and any licensed dependencies | Retrieve the selected source and start the required runtime |
 
-```bash
-export AWS_PROFILE=daylily-service-lsmc
-export AWS_REGION=us-west-2
-aws sts get-caller-identity --profile "$AWS_PROFILE"
-```
+## Supply private settings locally
 
-If the identity check fails, fix AWS credentials before running DayEC.
+Populate your own `$HOME/.config/daylily/daylily_cli_global.yaml`
+using the [global settings template](../config/daylily_cli_global.yaml).
 
-## IAM Expectations
+| Key | Site value |
+| --- | --- |
+| `daylily.git_ephemeral_cluster_repo` | The explicitly selected DYEC distribution URL supported by this release |
+| `daylily.analysis_results_bucket` | Results bucket name, without a URI scheme or prefix |
+| `daylily.sentieon_license.mode` | `server` |
+| `daylily.sentieon_license.endpoint` | Authorized license host and port in `host:port` form |
 
-The operator path needs permissions for:
+Provisioning also requires four site-specific references in the cluster
+configuration. Supply `dyec_deploy_key_policy_arn` and
+`dyec_deploy_key_secret_arn` for DYEC, and `dayoa_deploy_key_policy_arn`
+and `dayoa_deploy_key_secret_arn` for DayOA. Bind each pair to the selected
+repository. Keep credential values in the site's credential store. The
+distribution supplies no deploy keys or license service.
 
-- STS identity inspection
-- IAM inspection and DayEC bootstrap policy checks
-- Service Quotas reads
-- EC2 and VPC inspection
-- CloudFormation
-- ParallelCluster operations
-- FSx for Lustre, including data repository associations and data repository tasks
-- S3 list/read for reference and run buckets
-- S3 write for selected analysis export destinations
-- Systems Manager command and interactive sessions
-- Budgets and tagging paths used by DayEC cost controls
+Use the Secrets Manager prefix `dayec/github-deploy-keys/daylily` for
+deploy keys. The managed GitHub token helper, when used, names the secret
+`dayec/github-token/daylily-dayoa-dyec`. Its repository allowlist contains
+only `Daylily-Informatics/daylily-ephemeral-cluster` and `Daylily-Informatics/daylily-omics-analysis`.
+The [release configuration](../CONTRIBUTING.md#prepare-a-paired-release)
+sets the exact source versions. The operator supplies access to both repositories.
 
-Admin bootstrap helpers are packaged under:
+The results prefix is specific to the final cluster name. Use an empty prefix
+for a new cluster. Intentional reattachment to an existing prefix needs the
+explicit nonempty-prefix option and the recorded binding. See
+[storage roles](dra_fsx_strategy.md).
 
-- `daylily_ec/resources/payload/bin/admin/daylily_ephemeral_cluster_bootstrap_global.sh`
-- `daylily_ec/resources/payload/bin/admin/daylily_ephemeral_cluster_bootstrap_region.sh`
+## Prepare the operator environment
 
-The intended model is group-based policy attachment for operator IAM users.
+The named profile needs the operations selected for the site. These can
+include identity and quota inspection, VPC and EC2 access, CloudFormation,
+ParallelCluster, FSx associations, S3, Systems Manager and budget operations.
+Additional accounting or reporting features have their own requirements.
 
-## Session Manager
+The operator shell needs the AWS CLI and Session Manager plugin. The headnode
+must be reachable through Systems Manager using the selected platform's
+session settings. Use `dyec headnode connect` for interactive sessions.
 
-The supported connect path requires the regional document:
+## Interpret a preflight failure
 
-```text
-SSM-SessionManagerRunShell
-```
+- **Identity or permission** — restore access for the selected profile.
+- **Placement** — match the subnets, template and offered instance types to
+  the requested availability zone.
+- **Storage** — correct the named prefix, region or role with the access issue.
+- **Accounting** — select an existing service or arrange separate approval
+  for provisioning one. Preserve the original create state if setup failed.
 
-It must:
-
-- enable `runAs`
-- set default user to `ubuntu`
-- start in `/home/ubuntu`
-- launch a bash login shell
-- disable terminal software flow control before the shell starts
-
-Supported shell profile shape:
-
-```text
-cd /home/ubuntu && { stty -ixon -ixoff 2>/dev/null || true; exec bash -l; }
-```
-
-`dyec headnode connect` and SSM-backed command helpers fail if this surface is wrong.
-
-## S3 And FSx Layout
-
-Choose:
-
-- one target AWS region
-- one target AZ in that region
-- one reference S3 URI in that region
-- one control/validation data S3 URI in that region
-- one mutable staging prefix in the raw sequencing bucket, for example `s3://lsmc-ssf-sequencing-data/staged_external_data/`
-- one or more run-data buckets/prefixes, preferably in the same region
-- one analysis-result S3 URI for exports
-
-S3 buckets are regional, not AZ-scoped. Co-locate buckets and FSx in the same AWS region for the expected low-latency, lower-cost path. Cross-region reads or exports are possible only if AWS permissions and network paths allow them, and should be treated as slower and more expensive.
-
-Current FSx DRA strategy:
-
-- reference data DRA: `reference_s3_uri` to `/fsx/references`, including runtime assets under `/fsx/references/runtime_assets`
-- control/validation data DRA: on demand from `control_data_s3_uri` to `/fsx/control_data/...`
-- staging DRA: on demand from `<raw-seq-bucket>/staged_external_data/remote_stage_*/` to `/fsx/staging/staged_external_sequencing_data/remote_stage_*/`
-- run input DRA: selected S3 run prefix to `/fsx/run_dir_mounts/<mount_id>`
-- export DRA: one completed `/fsx/analysis_results/<executing_entity>/<analysis_id>` to the requested S3 analysis destination ending in `<executing_entity>/<analysis_id>/`
-
-The reference S3 URI is not the control-data S3 URI, staging S3 URI, or export destination. `dyec export` takes an explicit `--destination-s3-uri`.
-
-## Readiness Validation
-
-```bash
-dyec aws validate all \
-  --profile "$AWS_PROFILE" \
-  --region-az "$REGION_AZ" \
-  --config "$DAY_EX_CFG" \
-  --gap-analysis aws_gap.md
-
-dyec preflight \
-  --profile "$AWS_PROFILE" \
-  --region-az "$REGION_AZ" \
-  --config "$DAY_EX_CFG"
-```
-
-`aws validate` is read-only and intended for account readiness checks. `preflight` is the final operator validator before create.
-
-## Quotas
-
-Quota validation covers the rendered cluster shape and baseline resources, including:
-
-- On-Demand and Spot vCPU demand
-- requested instance type offerings in the target AZ
-- VPC, subnet, Elastic IP, NAT, and Internet Gateway headroom
-- EBS gp3 storage
-- FSx for Lustre capacity
-- visible Spot price signal
-
-Rerun validation when moving regions, changing AZs, changing cluster size, or changing the cluster template.
-
-## Local Toolchain
-
-Use:
-
-```bash
-source ./activate
-dyec runtime status
-dyec runtime check
-aws --version
-pcluster version
-session-manager-plugin
-```
-
-The supported checkout environment is `DAY-EC`.
+Continue with the [preflight and create commands](quickest_start.md).

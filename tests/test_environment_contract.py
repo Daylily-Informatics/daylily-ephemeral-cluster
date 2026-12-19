@@ -14,13 +14,14 @@ PAYLOAD_ENV = REPO_ROOT / "daylily_ec" / "resources" / "payload" / "environment.
 INIT_DAYEC = REPO_ROOT / "bin" / "init_dayec"
 PAYLOAD_INIT_DAYEC = REPO_ROOT / "daylily_ec" / "resources" / "payload" / "bin" / "init_dayec"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
+PARALLELCLUSTER_VERSION = "3.15.0"
 
 ACTIVE_ENV_FILES = [
     REPO_ROOT / "activate",
     INIT_DAYEC,
     PAYLOAD_INIT_DAYEC,
     REPO_ROOT / "README.md",
-    REPO_ROOT / "README.md.bland",
+    REPO_ROOT / "CONTRIBUTING.md",
     REPO_ROOT / "docs" / "DAY_EC_ENVIRONMENT.md",
     REPO_ROOT / "docs" / "aws_setup.md",
     REPO_ROOT / "docs" / "cli_reference.md",
@@ -30,7 +31,7 @@ ACTIVE_ENV_FILES = [
     REPO_ROOT / "docs" / "pip_install.md",
     REPO_ROOT / "docs" / "quickest_start.md",
     REPO_ROOT / "docs" / "testing_and_debugging.md",
-    REPO_ROOT / "docs" / "ultra_rapid_start.md",
+    REPO_ROOT / "docs" / "sequencing_input_contract.md",
 ]
 
 RETIRED_MINER_PATTERNS = (
@@ -68,6 +69,14 @@ def test_init_dayec_scripts_bootstrap_from_environment_yaml() -> None:
     expected = 'env_yaml="${RES_DIR}/environment.yaml"'
     assert expected in INIT_DAYEC.read_text(encoding="utf-8")
     assert expected in PAYLOAD_INIT_DAYEC.read_text(encoding="utf-8")
+
+
+def test_init_dayec_scripts_require_an_explicit_resource_directory() -> None:
+    expected = "DAYLILY_EC_RESOURCES_DIR is required. Source ./activate first."
+    for path in (INIT_DAYEC, PAYLOAD_INIT_DAYEC):
+        text = path.read_text(encoding="utf-8")
+        assert expected in text
+        assert "resources-dir" not in text
 
 
 def test_init_dayec_installs_repo_checkout_without_extras() -> None:
@@ -138,15 +147,24 @@ def test_pyproject_declares_expected_runtime_python_dependencies() -> None:
         "typer",
     }
     assert expected <= deps
-    assert "optional-dependencies" not in project["project"]
+
+
+def test_pyproject_pins_parallelcluster_exactly() -> None:
+    project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    specs = [
+        dep.strip()
+        for dep in project["project"]["dependencies"]
+        if _dep_name(dep) == "aws-parallelcluster"
+    ]
+
+    assert specs == [f"aws-parallelcluster=={PARALLELCLUSTER_VERSION}"]
 
 
 def test_pyproject_declares_cli_entrypoints() -> None:
     project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     scripts = project["project"]["scripts"]
 
-    assert scripts["daylily-ec"] == "daylily_ec.cli:main"
-    assert scripts["dyec"] == "daylily_ec.cli:main"
+    assert scripts == {"dyec": "daylily_ec.cli:main"}
 
 
 def test_legacy_day_env_surfaces_are_not_active() -> None:
@@ -167,7 +185,7 @@ def test_legacy_day_env_surfaces_are_not_active() -> None:
     )
 
 
-def test_legacy_day_env_assets_are_archived_or_quarantined() -> None:
+def test_retired_day_env_assets_are_excluded_from_the_distribution() -> None:
     assert not (REPO_ROOT / "config" / "day" / "daycli.yaml").exists()
     assert not (REPO_ROOT / "config" / "day" / "day.yaml").exists()
     assert not (REPO_ROOT / "config" / "day" / "day_env_installer.sh").exists()
@@ -188,39 +206,11 @@ def test_legacy_day_env_assets_are_archived_or_quarantined() -> None:
         REPO_ROOT / "daylily_ec" / "resources" / "payload" / "config" / "day" / "conda_base.yaml"
     ).exists()
 
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day.yaml").is_file()
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day_env_installer.sh").is_file()
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "conda_base.yaml").is_file()
-    assert (
-        REPO_ROOT
-        / "daylily_ec"
-        / "resources"
-        / "payload"
-        / "quarantine"
-        / "config"
-        / "day"
-        / "day.yaml"
-    ).is_file()
-    assert (
-        REPO_ROOT
-        / "daylily_ec"
-        / "resources"
-        / "payload"
-        / "quarantine"
-        / "config"
-        / "day"
-        / "day_env_installer.sh"
-    ).is_file()
-    assert (
-        REPO_ROOT
-        / "daylily_ec"
-        / "resources"
-        / "payload"
-        / "quarantine"
-        / "config"
-        / "day"
-        / "conda_base.yaml"
-    ).is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day.yaml").is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day_env_installer.sh").is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "conda_base.yaml").is_file()
+    assert not (REPO_ROOT / "bin" / "legacy").exists()
+    assert not (REPO_ROOT / "daylily_ec" / "resources" / "payload" / "quarantine").exists()
 
 
 def test_tracked_files_do_not_reintroduce_retired_miner_support() -> None:

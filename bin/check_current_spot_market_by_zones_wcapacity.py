@@ -106,12 +106,12 @@ def stability_metric(prices):
 
 def parse_arguments():
     """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(description="Calculate genomic workflow costs. Default costs all drawn from actual AWS run analysis, see: https://docs.google.com/spreadsheets/d/1x5RlXYAq3lTNChs6mVnP9NLytLkCT3a8OAtJfgUyWRg/edit?gid=480568932#gid=480568932 ")
+    parser = argparse.ArgumentParser(description="Calculate costs for an operator-supplied cluster template.")
     
     # Add arguments with default values and %(default)s in help string
     parser.add_argument(
         "-i", "--input", 
-        default=str(resource_path("config/day_cluster/prod_cluster.yaml")),
+        required=True,
         help="YAML config path (default: %(default)s)."
     )
     

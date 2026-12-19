@@ -1,50 +1,50 @@
-# Contributing
+# Contributing to Daylily Ephemeral Cluster
 
-Contributions are welcome. Keep the current operator workflow accurate, keep the docs canonical, and avoid reintroducing stale commands or paths.
+Start from a checkout with the [DYEC environment](docs/DAY_EC_ENVIRONMENT.md).
+Describe the operator's task, current behavior and intended result. Link the
+affected command or resource from the [source map](docs/portable-components.md).
 
-## Local Setup
+## Preserve the public interface
 
-From a repo checkout:
+Operators and automated integrations use `dyec`. Keep argument handling,
+errors and machine-readable outcomes in the same command path. Supply
+explicit configuration for site resources. Avoid embedding working account
+details, credentials, run records or private data in examples or fixtures.
 
-```bash
-./bin/check_prereq_sw.sh
-source ./activate
+A workflow integration should identify the repository and release, command,
+input schema, runtime, compatibility constraints and durable output paths.
+Maintain the source catalog and package resources together. A release
+selection and a previous validation result are different facts.
 
-daylily-ec info
-daylily-ec --help
-```
+## Prepare a paired release
 
-## Before Opening A Change
+The public repositories are `Daylily-Informatics/daylily-ephemeral-cluster`
+and `Daylily-Informatics/daylily-omics-analysis`. Match deployment settings
+and credential scope to both names. The 26.0.0 catalog selects DayOA 24.0.0.
 
-Run the checks that match your change:
+Bind the released workflow URL, `default_ref`, `dayoa_git_tags` and each
+command's `git_tag` to the selected workflow revision. Set the catalog
+build ID to the paired DYEC release. Keep the source and packaged catalogs
+in sync. Use numeric release tags for both sources.
 
-```bash
-pytest tests/
-daylily-ec --help
-daylily-ec info --help
-daylily-ec pricing snapshot --help
-daylily-ec headnode init --help
-```
+Keep the public license and original attribution. Identify applicable
+changes in the release notes. Exclude site-only deployment configuration
+and operational records from the distribution.
 
-If you touched operator scripts, also run the relevant helper `--help` commands from `bin/`.
+## Include the relevant evidence
 
-## Documentation Rules
+Describe what changed, which checks ran and which outcomes remain unknown.
+Use small synthetic examples for a local reproducer. Keep cloud-backed
+execution and deployment separate from ordinary source changes. See
+[testing and debugging](docs/testing_and_debugging.md) for reporting guidance.
 
-- `README.md` is the public, operator-first landing page.
-- `docs/quickest_start.md` is the canonical create-cluster runbook.
-- `docs/operations.md` covers the live day-2 operator workflow.
-- `docs/overview.md` carries the public narrative, architecture, and benchmark context.
-- Historical material belongs in `docs/archive/`, not in the live docs tree.
+Update the relevant maintained guide in the same change.
 
-When updating docs:
+- [README](README.md) introduces the operator path.
+- [Quick start](docs/quickest_start.md) covers release selection and cluster setup.
+- [Operations](docs/operations.md) covers an existing cluster.
+- [CLI reference](docs/cli_reference.md) links commands to outcomes.
+- [Overview](docs/overview.md) defines responsibilities and storage boundaries.
 
-- prefer current command output over hard-coded version prose
-- do not reference scripts that are not shipped in this repo
-- fix links when moving content
-- archive stale material instead of leaving duplicate live docs behind
-
-## Code And Review Notes
-
-- Prefer the Python control plane in `daylily_ec/` over growing new legacy shell behavior.
-- Preserve backward-compatible wrappers in `bin/` when they are still part of the user-facing flow.
-- Keep changes scoped and documented; if behavior changes, update the relevant operator doc in the same change.
+Preserve license notices and source attribution. Keep project discussions,
+private plans and real execution evidence outside the distributable source.

@@ -16,6 +16,13 @@ Parameters:
   PrivateSubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: Private subnet for the accounting DB host.
+  AssignPublicIpAddress:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Assign a public IP when the selected subnet is public and has no NAT-backed private egress.
   InstanceType:
     Type: String
     Default: t4g.micro
@@ -75,6 +82,20 @@ Resources:
           Value: !Ref VpcId
         - Key: daylily-ec:managed-by
           Value: daylily-ephemeral-cluster
+
+  AccountingClientSecretReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${EnvironmentName} head-node access to the accounting password secret"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: !Ref AccountingPasswordSecret
 
   AccountingDbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -182,7 +203,7 @@ Resources:
         HttpTokens: required
         HttpEndpoint: enabled
       NetworkInterfaces:
-        - AssociatePublicIpAddress: false
+        - AssociatePublicIpAddress: !Ref AssignPublicIpAddress
           DeviceIndex: 0
           GroupSet:
             - !Ref AccountingDbSecurityGroup
@@ -233,6 +254,9 @@ Resources:
           if ! grep -Eq '^[[:space:]]*bind-address[[:space:]]*=' /etc/mysql/mariadb.conf.d/50-server.cnf; then
             printf '\nbind-address = 0.0.0.0\n' >> /etc/mysql/mariadb.conf.d/50-server.cnf
           fi
+          sed -i '/^[[:space:]]*max_connect_errors[[:space:]]*=/d' /etc/mysql/mariadb.conf.d/50-server.cnf
+          sed -i '/^\[mysqld\]$/a max_connect_errors = 4294967295' /etc/mysql/mariadb.conf.d/50-server.cnf
+          grep -Fxq 'max_connect_errors = 4294967295' /etc/mysql/mariadb.conf.d/50-server.cnf
 
           systemctl enable mariadb
           systemctl restart mariadb
@@ -276,6 +300,9 @@ Outputs:
   AccountingClientSecurityGroupId:
     Description: Security group to attach to the ParallelCluster head node.
     Value: !Ref AccountingClientSecurityGroup
+  AccountingClientSecretReadPolicyArn:
+    Description: Least-privilege managed policy for ParallelCluster head nodes.
+    Value: !Ref AccountingClientSecretReadPolicy
   AccountingInstanceId:
     Description: Retained private MariaDB EC2 instance ID.
     Value: !Ref AccountingDbHost

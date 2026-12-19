@@ -5,8 +5,7 @@ usage() {
   cat <<'USAGE'
 Bootstrap region-scoped IAM policies for Daylily ephemeral cluster workflows.
 
-This script creates or updates the Daylily region policy alongside the
-ParallelCluster Lambda adjust policy.
+This script creates or updates the Daylily region policy.
 
 It attaches the region policy to an IAM *group* (recommended) and ensures the
 target IAM user is a member of that group. Run this once per AWS region in which
@@ -54,7 +53,8 @@ ACCOUNT_ID="$("${AWS[@]}" sts get-caller-identity --query Account --output text)
 }
 
 REGION_POLICY_NAME="DaylilyRegionalEClusterPolicy-${REGION}"
-ADJUST_POLICY_NAME="DaylilyPClusterLambdaAdjustRoles"
+# The obsolete broad Lambda attach/detach grant is no longer created.
+# Retiring any already-existing grant is a separate approved IAM operation.
 
 REGION_POLICY_DOC=$(cat <<JSON
 {
@@ -71,20 +71,6 @@ REGION_POLICY_DOC=$(cat <<JSON
         "sns:DeleteTopic"
       ],
       "Resource": "arn:aws:sns:${REGION}:${ACCOUNT_ID}:*"
-    }
-  ]
-}
-JSON
-)
-
-ADJUST_POLICY_DOC=$(cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [ "iam:AttachRolePolicy", "iam:DetachRolePolicy" ],
-      "Resource": "*"
     }
   ]
 }
@@ -140,30 +126,6 @@ create_or_update_policy() {
 }
 
 REGION_ARN="$(create_or_update_policy "${REGION_POLICY_NAME}" "${REGION_POLICY_DOC}")"
-ADJUST_ARN="$(create_or_update_policy "${ADJUST_POLICY_NAME}" "${ADJUST_POLICY_DOC}")"
-
-sleep 7
-
-echo "Scanning for ParallelCluster Lambda roles to grant attach/detach..."
-ROLE_NAMES="$("${AWS[@]}" iam list-roles \
-  --query "Roles[?starts_with(RoleName, 'ParallelClusterLambdaRole-')].RoleName" \
-  --output text || true)"
-
-if [[ -z "${ROLE_NAMES}" ]]; then
-  echo "No ParallelClusterLambdaRole-* roles found yet. Create a cluster and re-run this script to attach the adjust policy."
-else
-  for RN in ${ROLE_NAMES}; do
-    echo "Ensuring ${ADJUST_POLICY_NAME} is attached to role: ${RN}"
-    ATTACHED="$("${AWS[@]}" iam list-attached-role-policies --role-name "${RN}" \
-      --query "AttachedPolicies[?PolicyArn=='${ADJUST_ARN}'] | length(@)" --output text)"
-    if [[ "${ATTACHED}" != "0" ]]; then
-      echo "  - already attached"
-    else
-      "${AWS[@]}" iam attach-role-policy --role-name "${RN}" --policy-arn "${ADJUST_ARN}"
-      echo "  - attached"
-    fi
-  done
-fi
 
 ensure_user_exists() {
   local user="$1"
@@ -220,5 +182,4 @@ cat <<SUMMARY
 ✅ Done.
   - ${REGION_POLICY_NAME}: ${REGION_ARN} (attached to IAM group ${GROUP_NAME})
   - IAM user ${USER_NAME} is a member of ${GROUP_NAME}
-  - ${ADJUST_POLICY_NAME}: ${ADJUST_ARN}
 SUMMARY

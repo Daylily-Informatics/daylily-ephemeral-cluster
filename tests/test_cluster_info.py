@@ -139,6 +139,11 @@ def _patch_headnode_config_check(monkeypatch, *, configured: bool = True):
             ),
         )
 
+    def fake_activity(row, *, profile, region):
+        row.update(slurm_job_count=2, controller_count=1, controllers_running=True,
+                   controllers_observed_at="2026-04-21T07:28:00Z", slurm_observed_at="2026-04-21T07:28:00Z")
+
+    monkeypatch.setattr(cli_module, "_cluster_activity_status", fake_activity)
     monkeypatch.setattr(ssm_module, "run_shell", fake_run_shell)
     return scripts
 
@@ -199,6 +204,57 @@ class TestClusterInfoTable:
         }
         assert scripts == []
 
+    def test_cluster_jobs_summarizes_ready_clusters(self, monkeypatch):
+        import daylily_ec.aws.ssm as ssm_module
+
+        _activate_dayec_runtime(monkeypatch)
+        monkeypatch.setenv("AWS_PROFILE", "test-profile")
+        calls: list[tuple[str, str, str, dict]] = []
+        monkeypatch.setattr(ssm_module, "wait_for_ssm_online", lambda *args, **kwargs: None)
+
+        def fake_run_shell(instance_id, region, script, **kwargs):
+            calls.append((instance_id, region, script, kwargs))
+            return SsmCommandResult(
+                command_id="cmd-1",
+                instance_id=instance_id,
+                status="Success",
+                response_code=0,
+                stdout=(
+                    "DAY-EC activated.\n"
+                    "__DYEC_CLUSTER_JOBS_BEGIN__\n"
+                    "101|R\n102|PD\n103|CF\n"
+                    "__DYEC_CLUSTER_JOBS_END__\n"
+                ),
+                stderr="",
+            )
+
+        monkeypatch.setattr(ssm_module, "run_shell", fake_run_shell)
+        with patch("subprocess.run", side_effect=_side_effect_for_happy):
+            result = runner.invoke(
+                app,
+                ["--json", "cluster", "jobs", "--region", "us-west-2"],
+            )
+
+        assert result.exit_code == 0
+        data = json.loads(result.stdout)
+        assert data["regions"] == ["us-west-2"]
+        alpha, beta = data["clusters"]
+        assert alpha["name"] == "alpha"
+        assert alpha["job_query_status"] == "SUCCESS"
+        assert alpha["total_jobs"] == 3
+        assert alpha["running_jobs"] == 1
+        assert alpha["pending_jobs"] == 1
+        assert alpha["other_jobs"] == 1
+        assert alpha["jobs_by_state"] == {"CF": 1, "PD": 1, "R": 1}
+        assert beta["name"] == "beta"
+        assert beta["job_query_status"] == "CLUSTER_NOT_READY"
+        assert beta["total_jobs"] is None
+        assert beta["jobs_by_state"] == {}
+        assert len(calls) == 1
+        assert calls[0][0] == "i-alpha"
+        assert "squeue --noheader -o" in calls[0][2]
+        assert calls[0][3]["as_user"] == "auto"
+
     def test_cluster_list_verbose_json_output(self, monkeypatch):
         _activate_dayec_runtime(monkeypatch)
         monkeypatch.setenv("AWS_PROFILE", "test-profile")
@@ -219,6 +275,8 @@ class TestClusterInfoTable:
         assert data["clusters"][0]["headnode_launched_at"] == "2026-04-21T07:23:41.000Z"
         assert data["clusters"][0]["ip"] == "1.2.3.4"
         assert data["clusters"][0]["instance_id"] == "i-alpha"
+        assert data["clusters"][0]["slurm_job_count"] == 2
+        assert data["clusters"][0]["controller_count"] == 1
         assert data["clusters"][0]["headnode_configured"] is True
         assert data["clusters"][0]["headnode_configured_text"] == "YES"
         assert "details" not in data["clusters"][0]
@@ -240,7 +298,7 @@ class TestClusterInfoTable:
         data = json.loads(result.stdout)
         assert data["clusters"][0]["headnode_configured"] is False
         assert data["clusters"][0]["headnode_configured_text"] == "NO"
-        assert "day-clone: command not found" in data["clusters"][0]["headnode_config_error"]
+        assert "headnode readiness command failed" in data["clusters"][0]["headnode_config_error"]
 
     def test_cluster_list_table_defaults_to_name_region_and_ip(self, monkeypatch):
         _activate_dayec_runtime(monkeypatch)

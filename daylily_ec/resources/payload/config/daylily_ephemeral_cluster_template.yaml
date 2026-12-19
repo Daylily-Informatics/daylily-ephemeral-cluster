@@ -1,52 +1,63 @@
 ephemeral_cluster:
   config:
+    analysis_results_sync_mode: [USESETVALUE, "", "bidirectional"]
+    sequencing_data_s3_uri: [PROMPTUSER, "", ""]
     reference_s3_uri: [PROMPTUSER, "", ""]
     control_data_s3_uri: [PROMPTUSER, "", ""]
     stage_s3_uri: [PROMPTUSER, "", ""]
     export_destination_s3_uri: [PROMPTUSER, "", ""]
     public_subnet_id: [PROMPTUSER, "", ""]
     private_subnet_id: [PROMPTUSER, "", ""]
+    pcluster_backport_manifest: [PROMPTUSER, "", ""]
     iam_policy_arn: [PROMPTUSER, "", ""]
-    cluster_name: [PROMPTUSER, "majors-cluster", ""]
+    cluster_name: [PROMPTUSER, "", ""]
     budget_email: [PROMPTUSER, "", ""]
     allowed_budget_users: [PROMPTUSER, "ubuntu", ""]
-    budget_amount: [PROMPTUSER, "200", ""]
+    budget_amount: [PROMPTUSER, "500", ""]
     global_allowed_budget_users: [PROMPTUSER, "ubuntu", ""]
     global_budget_amount: [PROMPTUSER, "200", ""]
-    enforce_budget: [PROMPTUSER, "skip", ""]
-    cluster_template_yaml: [PROMPTUSER, "config/day_cluster/prod_cluster.yaml", ""]
+    enforce_budget: [PROMPTUSER, "true", ""]
+    cost_center_name: [PROMPTUSER, "", ""]
+    cost_center_monthly_cap_usd: [PROMPTUSER, "500", ""]
+    cost_center_allowed_users: [PROMPTUSER, "ubuntu", ""]
+    cluster_template_yaml: [PROMPTUSER, "", ""]
     headnode_instance_type: [PROMPTUSER, "r7i.2xlarge", ""]
     fsx_fs_size: [PROMPTUSER, "4800", ""]
+    fsx_deployment_type: [PROMPTUSER, "PERSISTENT_2", ""]
+    fsx_throughput_mbps_per_tib: [PROMPTUSER, "1000", ""]
+    fsx_lustre_version: [USESETVALUE, "", "2.15"]
+    fsx_metadata_mode: [USESETVALUE, "", "UNSPECIFIED"]
+    fsx_encryption_mode: [USESETVALUE, "", "AWS_MANAGED_FSX"]
+    fsx_owner: [USESETVALUE, "", "PARALLELCLUSTER"]
+    fsx_lifecycle: [USESETVALUE, "", "CLUSTER_BOUND"]
+    sweep_protection_tag: [USESETVALUE, "", "dyec-preserve=true"]
     enable_detailed_monitoring: [PROMPTUSER, "false", ""]
     delete_local_root: [PROMPTUSER, "true", ""] # false or true
-    auto_delete_fsx: [PROMPTUSER, "Delete", ""] # Delete or Retain
+    dragen_license_policy_arn: [PROMPTUSER, "", ""]
+    dragen_license_secret_arn: [PROMPTUSER, "", ""]
+    dyec_deploy_key_policy_arn: [PROMPTUSER, "", ""]
+    dyec_deploy_key_secret_arn: [PROMPTUSER, "", ""]
+    dayoa_deploy_key_policy_arn: [PROMPTUSER, "", ""]
+    dayoa_deploy_key_secret_arn: [PROMPTUSER, "", ""]
     heartbeat_email: [PROMPTUSER, "", ""]
     heartbeat_schedule: [PROMPTUSER, "rate(60 minutes)", ""]
     heartbeat_scheduler_role_arn: [PROMPTUSER, "", ""]
     spot_instance_allocation_strategy: [PROMPTUSER, "price-capacity-optimized", ""]
-    slurm_accounting_enabled: [PROMPTUSER, "false", ""]
-    slurm_accounting_create_db: [PROMPTUSER, "false", ""]
-    slurm_accounting_stack_name: [PROMPTUSER, "", ""]
-    slurm_accounting_database_name: [PROMPTUSER, "dayec_slurm_acct", ""]
-    slurm_accounting_db_username: [PROMPTUSER, "slurm_acct", ""]
-    slurm_accounting_instance_type: [PROMPTUSER, "t4g.micro", ""]
     max_count_8I: [PROMPTUSER, "1", ""]
+    max_count_96I_NVME: [PROMPTUSER, "1", ""]
     max_count_128I: [PROMPTUSER, "1", ""]
     max_count_192I: [PROMPTUSER, "1", ""]
+    max_count_384I: [PROMPTUSER, "1", ""]
   template_defaults:
     # keep as you had; these are fallbacks if default_value is empty
     headnode_instance_type: "r7i.2xlarge"
-    fsx_fs_size: "7200"
+    fsx_fs_size: "4800"
     enable_detailed_monitoring: "false"
     delete_local_root: "true"
-    auto_delete_fsx: "Delete"
     heartbeat_schedule: "rate(60 minutes)"
     spot_instance_allocation_strategy: "price-capacity-optimized"
-    slurm_accounting_enabled: "false"
-    slurm_accounting_create_db: "false"
-    slurm_accounting_database_name: "dayec_slurm_acct"
-    slurm_accounting_db_username: "slurm_acct"
-    slurm_accounting_instance_type: "t4g.micro"
     max_count_8I: "1"
+    max_count_96I_NVME: "1"
     max_count_128I: "1"
     max_count_192I: "1"
+    max_count_384I: "1"

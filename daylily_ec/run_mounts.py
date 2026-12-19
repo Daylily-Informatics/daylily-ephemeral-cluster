@@ -20,28 +20,47 @@ from daylily_ec.state.store import config_dir
 
 MOUNT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_MOUNT_ID_LENGTH = 128
+MAX_ACTIVE_DATA_REPOSITORY_ASSOCIATIONS = 8
 FSX_RUN_MOUNT_ROOT = "/run_dir_mounts/"
 HEADNODE_RUN_MOUNT_ROOT = "/fsx/run_dir_mounts/"
+MOUNT_PURPOSE_SEQUENCING = "sequencing-data"
 MOUNT_PURPOSE_RUN = "run"
 MOUNT_PURPOSE_REFERENCE = "reference"
+MOUNT_PURPOSE_RUNTIME_ASSET = "runtime-asset"
 MOUNT_PURPOSE_CONTROL_DATA = "control-data"
 MOUNT_PURPOSE_STAGING = "staging"
 MOUNT_PURPOSE_CUSTOM = "custom"
 MOUNT_PURPOSES = (
+    MOUNT_PURPOSE_SEQUENCING,
     MOUNT_PURPOSE_RUN,
     MOUNT_PURPOSE_REFERENCE,
+    MOUNT_PURPOSE_RUNTIME_ASSET,
     MOUNT_PURPOSE_CONTROL_DATA,
     MOUNT_PURPOSE_STAGING,
     MOUNT_PURPOSE_CUSTOM,
 )
+IMPORT_ONLY_MOUNT_PURPOSES = frozenset(
+    (
+        MOUNT_PURPOSE_SEQUENCING,
+        MOUNT_PURPOSE_RUN,
+        MOUNT_PURPOSE_REFERENCE,
+        MOUNT_PURPOSE_RUNTIME_ASSET,
+        MOUNT_PURPOSE_CONTROL_DATA,
+        MOUNT_PURPOSE_STAGING,
+    )
+)
 PURPOSE_FSX_ROOTS = {
+    MOUNT_PURPOSE_SEQUENCING: "/sequencing_run_data/",
     MOUNT_PURPOSE_RUN: "/run_dir_mounts/",
     MOUNT_PURPOSE_REFERENCE: "/references/",
+    MOUNT_PURPOSE_RUNTIME_ASSET: "/reference_asset_mounts/",
     MOUNT_PURPOSE_CONTROL_DATA: "/control_data/",
     MOUNT_PURPOSE_STAGING: "/staging/",
 }
 STATIC_ROLE_ROOTS = (
+    "/sequencing_run_data/",
     "/references/",
+    "/reference_asset_mounts/",
     "/control_data/",
     "/staging/",
 )
@@ -50,7 +69,9 @@ ALL_AUTO_IMPORT_EVENTS = ("NEW", "CHANGED", "DELETED")
 TERMINAL_FAILURE_LIFECYCLES = {"FAILED", "MISCONFIGURED"}
 INACTIVE_LIFECYCLES = {"DELETED", "DELETING", "DELETE_IN_PROGRESS", "FAILED"}
 RUN_MOUNT_PURPOSE_TAG = "run-dir-mount"
-ATLAS_RW_MARKER = ".atlas_rw"
+DYEC_RW_MARKER = ".dyec_rw"
+# A legacy marker still protects data associated with older writeback mounts.
+CACHE_WRITEBACK_MARKERS = (DYEC_RW_MARKER, ".atlas_rw")
 STATE_SCHEMA_VERSION = 1
 LOCAL_PROJECTION_CREATED = "created"
 LOCAL_PROJECTION_PRESENT = "present"
@@ -89,13 +110,20 @@ class RunMountRecord:
     tags: Dict[str, str] = dataclasses.field(default_factory=dict)
     warnings: Sequence[str] = dataclasses.field(default_factory=tuple)
     local_projection_status: str = LOCAL_PROJECTION_UNKNOWN
+    reused_existing_mount: bool = False
+    overlap_message: str = ""
+    requested_source_s3_uri: str = ""
+    requested_file_system_path: str = ""
+    requested_headnode_path: str = ""
+    association_file_system_path: str = ""
+    association_headnode_path: str = ""
 
     @property
     def data_repository_path(self) -> str:
         return self.source_s3_uri
 
     def to_output_payload(self) -> Dict[str, Any]:
-        """Return stable JSON fields consumed by Ursa and operators."""
+        """Return stable JSON fields consumed by operators and callers."""
         payload: Dict[str, Any] = {
             "mount_id": self.mount_id,
             "purpose": self.purpose,
@@ -126,6 +154,21 @@ class RunMountRecord:
         if self.warnings:
             payload["warnings"] = list(self.warnings)
         payload["local_projection_status"] = self.local_projection_status
+        payload["reused_existing_mount"] = self.reused_existing_mount
+        if self.overlap_message:
+            payload["message"] = self.overlap_message
+            payload["overlap_message"] = self.overlap_message
+        if self.requested_source_s3_uri:
+            payload["requested_source_s3_uri"] = self.requested_source_s3_uri
+        if self.requested_file_system_path:
+            payload["requested_file_system_path"] = self.requested_file_system_path
+        if self.requested_headnode_path:
+            payload["requested_headnode_path"] = self.requested_headnode_path
+            payload["usable_headnode_path"] = self.requested_headnode_path
+        if self.association_file_system_path:
+            payload["association_file_system_path"] = self.association_file_system_path
+        if self.association_headnode_path:
+            payload["association_headnode_path"] = self.association_headnode_path
         return payload
 
     def to_state_payload(self) -> Dict[str, Any]:
@@ -256,7 +299,7 @@ def normalize_file_system_path(
             f"FSx file-system path for purpose {normalized_purpose} must be under {root}."
         )
     if root and normalized == root:
-        if normalized_purpose not in {MOUNT_PURPOSE_CONTROL_DATA, MOUNT_PURPOSE_STAGING}:
+        if normalized_purpose not in {MOUNT_PURPOSE_SEQUENCING, MOUNT_PURPOSE_CONTROL_DATA, MOUNT_PURPOSE_STAGING}:
             raise RunMountError(
                 f"FSx file-system path must not be the {normalized_purpose} mount root."
             )
@@ -266,8 +309,8 @@ def normalize_file_system_path(
         for role_root in STATIC_ROLE_ROOTS + (FSX_RUN_MOUNT_ROOT,)
     ):
         raise RunMountError(
-            "Use a concrete --purpose for /references, /control_data, "
-            "/staging, or /run_dir_mounts paths."
+            "Use a concrete --purpose for /references, /reference_asset_mounts, "
+            "/control_data, /staging, or /run_dir_mounts paths."
         )
     return normalized
 
@@ -317,6 +360,123 @@ def validate_no_overlaps(
             raise RunMountError(f"S3 source prefix overlaps active DRA {assoc_id}: {existing_s3}")
 
 
+def _s3_prefix_suffix(parent_uri: str, child_uri: str) -> Optional[str]:
+    """Return child suffix when parent_uri contains child_uri, else None."""
+    parent = normalize_s3_uri(parent_uri)
+    child = normalize_s3_uri(child_uri)
+    if child == parent:
+        return ""
+    if not child.startswith(parent):
+        return None
+    return child[len(parent) :].strip("/")
+
+
+def _append_file_system_suffix(file_system_path: str, suffix: str) -> str:
+    base = _normalize_absolute_fsx_api_path(file_system_path)
+    cleaned = str(suffix or "").strip("/")
+    if not cleaned:
+        return base
+    parts = PurePosixPath(cleaned).parts
+    if any(part in {"", ".", "..", "/"} for part in parts):
+        raise RunMountError(f"Unsafe S3 suffix cannot be mapped to FSx path: {suffix!r}.")
+    return f"{base}{cleaned}/"
+
+
+def reusable_existing_mount_for_request(
+    associations: Iterable[Dict[str, Any]],
+    *,
+    file_system_path: str,
+    source_s3_uri: str,
+) -> Optional[tuple[Dict[str, Any], str, str]]:
+    """Return an active association that already exposes the requested S3 prefix.
+
+    The reusable case is intentionally narrow: an existing active DRA must contain
+    the requested S3 prefix. If the requested prefix is broader than an existing
+    DRA, or only the FSx paths overlap, the request still fails later with the
+    existing strict overlap error instead of silently pointing at partial or
+    unrelated data.
+    """
+    requested_source = normalize_s3_uri(source_s3_uri)
+    requested_fsx = _normalize_absolute_fsx_api_path(file_system_path)
+    for association in associations:
+        if not association_is_active(association):
+            continue
+        existing_s3 = str(association.get("DataRepositoryPath") or "")
+        existing_fsx = str(association.get("FileSystemPath") or "")
+        if not existing_s3 or not existing_fsx:
+            continue
+        suffix = _s3_prefix_suffix(existing_s3, requested_source)
+        if suffix is None:
+            continue
+        usable_fsx = _append_file_system_suffix(existing_fsx, suffix)
+        requested_headnode = headnode_path_from_file_system_path(usable_fsx)
+        message = (
+            "Requested mount overlaps an existing active FSx data repository "
+            f"association; use {requested_headnode} instead of creating a new DRA."
+        )
+        return association, usable_fsx, message
+    for association in associations:
+        if not association_is_active(association):
+            continue
+        existing_fsx = str(association.get("FileSystemPath") or "")
+        if existing_fsx and paths_overlap(existing_fsx, requested_fsx):
+            assoc_id = str(association.get("AssociationId") or "unknown")
+            raise RunMountError(
+                "Requested FSx path overlaps active DRA "
+                f"{assoc_id}: {existing_fsx}; the existing DRA does not contain "
+                f"requested S3 prefix {requested_source}."
+            )
+    return None
+
+
+def mount_candidate(associations, *, fsx_file_system_id, active_count, file_system_path, source_s3_uri):
+    request = {"file_system_path": file_system_path, "source_s3_uri": source_s3_uri}
+    reuse = reusable_existing_mount_for_request(associations, **request)
+    if reuse is None:
+        if active_count >= MAX_ACTIVE_DATA_REPOSITORY_ASSOCIATIONS:
+            raise RunMountError(
+                f"FSx file system {fsx_file_system_id} already has {active_count} active DRAs."
+            )
+        validate_no_overlaps(associations, **request)
+    return reuse
+
+
+def inspect_mount_admission(*, cluster_name, fsx_file_system_id, region, profile, requests):
+    """Resolve each proposed read-only input against one native FSx association snapshot."""
+    _require_region(region)
+    if not fsx_file_system_id and not cluster_name:
+        raise RunMountError("Provide --cluster or --fsx-file-system-id.")
+    client = _build_fsx_client(region=region, profile=profile)
+    filesystem = fsx_file_system_id or resolve_fsx_file_system_id(client, cluster_name)
+    associations = list_data_repository_associations(client, filesystem)
+    active_count = sum(association_is_active(item) for item in associations)
+    decisions = []
+    for request in requests:
+        source = normalize_s3_uri(request["source_s3_uri"])
+        path = _normalize_absolute_fsx_api_path(request["file_system_path"])
+        decision = {"source_s3_uri": source, "file_system_path": path}
+        try:
+            reuse = mount_candidate(
+                associations, fsx_file_system_id=filesystem, active_count=active_count,
+                file_system_path=path, source_s3_uri=source,
+            )
+        except RunMountError as exc:
+            decision.update(disposition="UNAVAILABLE", reason=str(exc))
+        else:
+            if reuse is None:
+                decision.update(disposition="CREATE")
+            else:
+                association, usable_path, _ = reuse
+                s3 = association.get("S3") or {}
+                decision.update(disposition="REUSE", usable_file_system_path=usable_path,
+                                read_only=_association_is_read_only(association),
+                                auto_import_events=(s3.get("AutoImportPolicy") or {}).get("Events") or [])
+        decisions.append(decision)
+    return {"schema_version": "dyec.mounts.admission.v1", "file_system_id": filesystem,
+            "available_new_associations": max(0, MAX_ACTIVE_DATA_REPOSITORY_ASSOCIATIONS - active_count),
+            "active_associations": active_count, "requests": decisions}
+
+
 def parse_auto_import_events(raw: Optional[str]) -> List[str]:
     """Parse the CLI auto-import value."""
     if raw is None or raw.strip() == "":
@@ -342,7 +502,49 @@ def parse_auto_export_events(
     return _parse_event_tokens(raw, default=())
 
 
-def atlas_rw_marker_candidates(source_s3_uri: str) -> List[tuple[str, str]]:
+def enforce_run_mount_readonly_policy(
+    *,
+    file_system_path: str,
+    read_only: bool,
+    auto_export_events: Sequence[str],
+) -> None:
+    """Keep run-directory mount projections permanently read-only."""
+    normalized = _normalize_absolute_fsx_api_path(file_system_path)
+    if not normalized.startswith((FSX_RUN_MOUNT_ROOT, "/sequencing_run_data/")):
+        return
+    if (not read_only) or auto_export_events:
+        raise RunMountError(
+            "Mounts under /run_dir_mounts/ and /sequencing_run_data/ are always read-only and must not use "
+            "AutoExport. For read/write or AutoExport DRA mounts, choose an explicit "
+            "non-input --file-system-path and opt in with "
+            "--allow-writeback-admin."
+        )
+
+
+def enforce_import_mount_readonly_policy(
+    *,
+    purpose: str,
+    read_only: bool,
+    auto_export_events: Sequence[str],
+) -> None:
+    """Keep managed S3 import mounts import-only.
+
+    New or changed source data must be added to S3 and brought into FSx through
+    AutoImport; managed imports must not be promoted to FSx writeback mounts.
+    """
+    normalized_purpose = normalize_mount_purpose(purpose)
+    if normalized_purpose not in IMPORT_ONLY_MOUNT_PURPOSES:
+        return
+    if read_only and not auto_export_events:
+        return
+    raise RunMountError(
+        f"Mount purpose {normalized_purpose!r} is import-only and always read-only: do not use "
+        "--no-read-only or AutoExport. Add new or changed files to the source "
+        "S3 prefix and let FSx AutoImport materialize them under /fsx."
+    )
+
+
+def writeback_marker_candidates(source_s3_uri: str) -> List[tuple[str, str]]:
     """Return allowed ancestor marker keys for an opt-in read/write S3 prefix."""
     normalized = normalize_s3_uri(source_s3_uri)
     parsed = urlparse(normalized)
@@ -351,16 +553,16 @@ def atlas_rw_marker_candidates(source_s3_uri: str) -> List[tuple[str, str]]:
         return []
     candidates: List[tuple[str, str]] = []
     for depth in range(len(parts), 0, -1):
-        candidates.append((parsed.netloc, "/".join([*parts[:depth], ATLAS_RW_MARKER])))
+        candidates.append((parsed.netloc, "/".join([*parts[:depth], DYEC_RW_MARKER])))
     return candidates
 
 
-def verify_atlas_rw_marker(s3_client: Any, source_s3_uri: str) -> str:
-    """Require an explicit `.atlas_rw` marker at or above a writeback DRA prefix."""
-    candidates = atlas_rw_marker_candidates(source_s3_uri)
+def verify_writeback_marker(s3_client: Any, source_s3_uri: str) -> str:
+    """Require an explicit `.dyec_rw` marker at or above a writeback DRA prefix."""
+    candidates = writeback_marker_candidates(source_s3_uri)
     if not candidates:
         raise RunMountError(
-            "Read/write DRA mounts require an .atlas_rw marker under an S3 prefix; "
+            "Read/write DRA mounts require an .dyec_rw marker under an S3 prefix; "
             "bucket-root DRA mounts cannot be read/write."
         )
     checked: List[str] = []
@@ -378,7 +580,7 @@ def verify_atlas_rw_marker(s3_client: Any, source_s3_uri: str) -> str:
             raise RunMountError(f"Unable to verify read/write marker {marker_uri}: {exc}") from exc
         return marker_uri
     raise RunMountError(
-        "Read/write DRA mount denied: no .atlas_rw marker found at or above "
+        "Read/write DRA mount denied: no .dyec_rw marker found at or above "
         f"{normalize_s3_uri(source_s3_uri)}. Checked: {', '.join(checked)}"
     )
 
@@ -388,7 +590,7 @@ def parse_tags(
 ) -> Dict[str, str]:
     normalized_purpose = normalize_mount_purpose(purpose)
     tags: Dict[str, str] = {
-        "lsmc:purpose": (
+        "daylily:purpose": (
             RUN_MOUNT_PURPOSE_TAG if normalized_purpose == MOUNT_PURPOSE_RUN else normalized_purpose
         )
     }
@@ -431,12 +633,22 @@ def create_run_mount(
     )
     auto_import_events = list(request.auto_import_events)
     auto_export_events = list(request.auto_export_events)
+    enforce_import_mount_readonly_policy(
+        purpose=purpose,
+        read_only=request.read_only,
+        auto_export_events=auto_export_events,
+    )
+    enforce_run_mount_readonly_policy(
+        file_system_path=file_system_path,
+        read_only=request.read_only,
+        auto_export_events=auto_export_events,
+    )
     writeback_requested = (not request.read_only) or bool(auto_export_events)
     verified_rw_marker: Optional[str] = None
     if writeback_requested:
         if not request.allow_writeback_admin:
             raise RunMountError("Read/write DRA mounts require allow_writeback_admin.")
-        verified_rw_marker = verify_atlas_rw_marker(
+        verified_rw_marker = verify_writeback_marker(
             s3_client or _build_s3_client(region=request.region, profile=request.profile),
             source_s3_uri,
         )
@@ -450,16 +662,68 @@ def create_run_mount(
     validate_dra_compatible_file_system(filesystem)
     associations = list_data_repository_associations(client, fsx_file_system_id)
     active_count = sum(1 for association in associations if association_is_active(association))
-    if active_count >= 8:
-        raise RunMountError(
-            f"FSx file system {fsx_file_system_id} already has {active_count} active DRAs."
-        )
-    validate_no_overlaps(
-        associations,
+    reused = mount_candidate(
+        associations, fsx_file_system_id=fsx_file_system_id, active_count=active_count,
         file_system_path=file_system_path,
         source_s3_uri=source_s3_uri,
     )
-
+    if reused:
+        association, usable_file_system_path, message = reused
+        if request.wait and str(association.get("Lifecycle") or "") != "AVAILABLE":
+            association_id = str(association.get("AssociationId") or "")
+            if not association_id:
+                raise RunMountError("Existing DRA is missing its association id.")
+            association = wait_for_association(
+                client,
+                association_id,
+                target_lifecycles={"AVAILABLE"},
+                timeout_seconds=request.timeout_seconds,
+            )
+        association_file_system_path = _normalize_absolute_fsx_api_path(
+            str(association.get("FileSystemPath") or "")
+        )
+        association_headnode_path = headnode_path_from_file_system_path(
+            association_file_system_path
+        )
+        usable_headnode_path = headnode_path_from_file_system_path(usable_file_system_path)
+        warnings = [message]
+        if active_count >= 6:
+            warnings.append(
+                f"FSx file system {fsx_file_system_id} already has {active_count} active DRAs."
+            )
+        s3_config = association.get("S3") or {}
+        return RunMountRecord(
+            mount_id=mount_id,
+            purpose=purpose,
+            run_id=run_id,
+            platform=platform,
+            cluster_name=request.cluster_name,
+            region=request.region,
+            source_s3_uri=source_s3_uri,
+            fsx_file_system_id=fsx_file_system_id,
+            file_system_path=usable_file_system_path,
+            headnode_path=usable_headnode_path,
+            association_id=str(association.get("AssociationId") or ""),
+            lifecycle=str(association.get("Lifecycle") or "UNKNOWN"),
+            read_only=_association_is_read_only(association),
+            profile_hint=request.profile,
+            auto_import_events=tuple((s3_config.get("AutoImportPolicy") or {}).get("Events") or ()),
+            auto_export_events=tuple((s3_config.get("AutoExportPolicy") or {}).get("Events") or ()),
+            batch_import_metadata_on_create=request.batch_import_metadata_on_create,
+            created_at=_format_timestamp(association.get("CreationTime")) or _utc_now(),
+            updated_at=_utc_now(),
+            created_by=getpass.getuser(),
+            tags=dict(request.tags),
+            warnings=tuple(warnings),
+            local_projection_status=LOCAL_PROJECTION_PRESENT,
+            reused_existing_mount=True,
+            overlap_message=message,
+            requested_source_s3_uri=source_s3_uri,
+            requested_file_system_path=file_system_path,
+            requested_headnode_path=usable_headnode_path,
+            association_file_system_path=association_file_system_path,
+            association_headnode_path=association_headnode_path,
+        )
     params = _create_association_params(
         fsx_file_system_id=fsx_file_system_id,
         file_system_path=file_system_path,
@@ -664,6 +928,10 @@ def delete_run_mount(
         profile=profile,
         fsx_client=client,
     )
+    if is_startup_results_association(existing.file_system_path, existing.source_s3_uri):
+        raise RunMountError("The startup results association belongs to cluster retirement.")
+    if existing.purpose == MOUNT_PURPOSE_SEQUENCING:
+        raise RunMountError("The startup sequencing association belongs to the ParallelCluster stack; use cache release after consumption.")
     try:
         response = client.delete_data_repository_association(
             AssociationId=existing.association_id,
@@ -748,6 +1016,18 @@ def verify_run_mount(
         comment=f"Verify run mount {record.mount_id} on headnode",
     )
 
+    if record.purpose == MOUNT_PURPOSE_SEQUENCING:
+        verification = _parse_verification_stdout(result.stdout)
+        if (record.lifecycle != "AVAILABLE" or record.auto_export_events
+                or set(record.auto_import_events) != {"NEW", "CHANGED"}
+                or not verification.get("read_only_enforced")
+                or not verification.get("private_view_verified")):
+            raise RunMountError("Sequencing input policy or enforced read-only mount verification failed")
+        client = fsx_client or _build_fsx_client(region=region, profile=profile)
+        filesystem = client.describe_file_systems(FileSystemIds=[record.fsx_file_system_id])["FileSystems"][0]
+        mount_name = filesystem["LustreConfiguration"]["MountName"]
+        if not verification["fsx_source"].endswith(":/" + mount_name):
+            raise RunMountError("Headnode mount does not identify the association's FSx filesystem")
     payload = record.to_output_payload()
     payload["verified"] = True
     payload["verification"] = {
@@ -981,8 +1261,14 @@ def wait_for_association(
         if lifecycle in target_set:
             return association
         if lifecycle in TERMINAL_FAILURE_LIFECYCLES:
+            failure_details = association.get("FailureDetails") or {}
+            failure_message = str(failure_details.get("Message") or "").strip()
+            detail_suffix = (
+                f" Provider failure: {failure_message}" if failure_message else ""
+            )
             raise RunMountError(
                 f"FSx data repository association {association_id} entered {lifecycle}."
+                f"{detail_suffix}"
             )
         if time.time() >= deadline:
             raise RunMountError(
@@ -1045,6 +1331,13 @@ def purpose_from_file_system_path(file_system_path: str) -> Optional[str]:
     return MOUNT_PURPOSE_CUSTOM
 
 
+def is_startup_results_association(file_system_path: str, repository_path: str) -> bool:
+    from daylily_ec.results_binding import results_paths
+
+    match = re.fullmatch(r"/analysis_results/([A-Za-z][A-Za-z0-9-]*)/?", file_system_path)
+    return bool(match and repository_path.rstrip("/") + "/" == results_paths(match[1])[1])
+
+
 def _is_static_role_root_path(file_system_path: str) -> bool:
     try:
         normalized = _normalize_absolute_fsx_api_path(str(file_system_path or ""))
@@ -1062,6 +1355,8 @@ def extract_mount_id(file_system_path: str) -> str:
         suffix = normalized.strip("/")
     parts = suffix.split("/")
     if not suffix:
+        if purpose == MOUNT_PURPOSE_SEQUENCING:
+            return "sequencing-run-data"
         if purpose == MOUNT_PURPOSE_CONTROL_DATA:
             return "control_data"
         if purpose == MOUNT_PURPOSE_STAGING:
@@ -1077,9 +1372,10 @@ def extract_mount_id(file_system_path: str) -> str:
 
 
 def format_mount_created(record: RunMountRecord) -> str:
+    action = "Mount reused" if record.reused_existing_mount else "Mount created"
     return "\n".join(
         [
-            f"Mount created: {record.mount_id}",
+            f"{action}: {record.mount_id}",
             f"Purpose: {record.purpose}",
             f"Association ID: {record.association_id}",
             f"FSx file system: {record.fsx_file_system_id}",
@@ -1087,6 +1383,7 @@ def format_mount_created(record: RunMountRecord) -> str:
             f"Headnode path: {record.headnode_path}",
             f"Source S3 URI: {record.source_s3_uri}",
             f"Lifecycle: {record.lifecycle}",
+            *([record.overlap_message] if record.overlap_message else []),
         ]
     )
 
@@ -1200,8 +1497,9 @@ def _create_association_params(
         "FileSystemPath": file_system_path,
         "DataRepositoryPath": source_s3_uri,
         "BatchImportMetaDataOnCreate": batch_import_metadata_on_create,
-        "Tags": [{"Key": key, "Value": value} for key, value in sorted(tags.items())],
     }
+    if tags:
+        params["Tags"] = [{"Key": key, "Value": value} for key, value in sorted(tags.items())]
     s3_policy: Dict[str, Any] = {}
     if auto_import_events:
         s3_policy["AutoImportPolicy"] = {"Events": list(auto_import_events)}
@@ -1429,6 +1727,8 @@ def _run_headnode_shell(
 def _verification_script(headnode_path: str, platform: str) -> str:
     path = shlex.quote(headnode_path)
     _ = platform
+    if headnode_path.rstrip("/") == "/fsx/sequencing_run_data":
+        return "set -euo pipefail\nsudo -n /usr/local/sbin/daylily-sequencing-inputs check\n"
     python_code = "\n".join(
         [
             "import json, os, pathlib",
@@ -1463,6 +1763,9 @@ def _parse_verification_stdout(stdout: str) -> Dict[str, Any]:
         if isinstance(payload, dict):
             return {
                 "path": str(payload.get("path") or ""),
-                "usable": bool(payload.get("usable")),
+                "usable": bool(payload.get("usable") or payload.get("read_only_enforced")),
+                "read_only_enforced": bool(payload.get("read_only_enforced")),
+                "private_view_verified": bool(payload.get("private_view_verified")),
+                "fsx_source": str(payload.get("fsx_source") or ""),
             }
     return {"path": "", "usable": False}

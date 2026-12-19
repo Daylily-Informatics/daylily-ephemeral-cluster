@@ -1,7 +1,6 @@
 """Stage analysis samples into the headnode-visible FSx namespace.
 
-This module is the source of truth for ``daylily-ec samples stage`` and the
-legacy ``bin/daylily-stage-samples-from-local-to-headnode`` wrapper.
+This module is the source of truth for ``dyec samples stage``.
 """
 
 from __future__ import annotations
@@ -23,7 +22,13 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 RUN_ID = "RUN_ID"
-SAMPLE_ID = "SAMPLE_ID"
+SAMPLEID = "SAMPLEID"
+SPECIMEN_ID = "SPECIMEN_ID"
+SPECIMEN_EUID = "SPECIMEN_EUID"
+SAMPLE_EUID = "SAMPLE_EUID"
+ANALYSIS_UNIT_UID = "ANALYSIS_UNIT_UID"
+LIBRARY_EUID = "LIBRARY_EUID"
+CUSTOMER_DELIVERY_ID = "CUSTOMER_DELIVERY_ID"
 EXPERIMENT_ID = "EXPERIMENTID"
 SAMPLE_TYPE = "SAMPLE_TYPE"
 SAMPLESOURCE = "SAMPLESOURCE"
@@ -38,8 +43,6 @@ SEQBC_ID = "SEQBC_ID"
 PATH_TO_CONCORDANCE = "PATH_TO_CONCORDANCE_DATA_DIR"
 CONCORDANCE_CONTROL_PATH = "CONCORDANCE_CONTROL_PATH"
 TRUTH_DATA_DIR = "TRUTH_DATA_DIR"
-R1_FQ = "R1_FQ"
-R2_FQ = "R2_FQ"
 ILMN_R1_FQ = "ILMN_R1_FQ"
 ILMN_R2_FQ = "ILMN_R2_FQ"
 CG_R1_FQ = "CG_R1_FQ"
@@ -86,11 +89,24 @@ N_X = "N_X"
 N_Y = "N_Y"
 EXTERNAL_SAMPLE_ID = "EXTERNAL_SAMPLE_ID"
 SAMPLEUSE = "SAMPLEUSE"
+SPECIMEN_TYPE = "SPECIMEN_TYPE"
+EXTERNAL_SPECIMEN_ID = "EXTERNAL_SPECIMEN_ID"
+ORDER_TYPE = "ORDER_TYPE"
+IDDNA_UID = "IDDNA_UID"
+SPECIMEN_COMMENT = "SPECIMEN_COMMENT"
+SAMPLE_COMMENT = "SAMPLE_COMMENT"
+LIBRARY_COMMENT = "LIBRARY_COMMENT"
+SR_VCF_PATH = "SR_VCF_PATH"
+LR_VCF_PATH = "LR_VCF_PATH"
+AMPLIFICATION_TYPE = "AMPLIFICATION_TYPE"
+ALIGNED_REF_UID = "ALIGNED_REF_UID"
+MERGE_SINGLE = "MERGE_SINGLE"
 BWA_KMER = "BWA_KMER"
 DEEP_MODEL = "DEEP_MODEL"
 
 S3_MULTIPART_MIN_PART_SIZE = 5 * 1024 * 1024
 MOUNT_PATH_ROOTS = ("/fsx/run_dir_mounts", "/run_dir_mounts")
+SCRATCH_PATH_ROOTS = ("/fsx/scratch",)
 MOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 ONT_FASTQ_SHARD_RE = re.compile(
     r"^(?P<flowcell_id>[^_]+)_pass_(?P<tag>barcode[0-9]+|unclassified)_"
@@ -98,27 +114,68 @@ ONT_FASTQ_SHARD_RE = re.compile(
 )
 EMPTY_PATH_TOKENS = {"", "na", "none", "null"}
 
-KEY_FIELDS = [
+DAYOA12_MANIFEST_REQUIRED_FIELDS = [
+    SPECIMEN_ID,
+    SPECIMEN_EUID,
+    SAMPLEID,
+    SAMPLE_EUID,
+    ANALYSIS_UNIT_UID,
+    LIBRARY_EUID,
     RUN_ID,
-    SAMPLE_ID,
     EXPERIMENT_ID,
     SAMPLE_TYPE,
-    LIB_PREP,
-    SEQ_VENDOR,
-    SEQ_PLATFORM,
-]
-
-MANIFEST_REQUIRED_FIELDS = [
-    RUN_ID,
-    SAMPLE_ID,
-    EXPERIMENT_ID,
-    SAMPLE_TYPE,
+    SAMPLESOURCE,
+    SPECIMEN_TYPE,
+    SAMPLECLASS,
+    SAMPLEUSE,
+    ORDER_TYPE,
+    BIOLOGICAL_SEX,
     LIB_PREP,
     SEQ_VENDOR,
     SEQ_PLATFORM,
     LANE,
     SEQBC_ID,
 ]
+
+# These columns are part of the DayOA 12 schema, but their values are
+# intentionally conditional.  Persisted EUIDs are required only when metadata
+# enrichment or customer packaging is requested, CUSTOMER_DELIVERY_ID is
+# required only for customer delivery, and a blank ANALYSIS_UNIT_UID retains
+# DayOA's established deterministic construction contract.
+DAYOA12_CONDITIONALLY_REQUIRED_FIELDS = {
+    SPECIMEN_EUID,
+    SAMPLE_EUID,
+    ANALYSIS_UNIT_UID,
+    LIBRARY_EUID,
+    CUSTOMER_DELIVERY_ID,
+}
+DAYOA12_NONBLANK_REQUIRED_FIELDS = [
+    field
+    for field in DAYOA12_MANIFEST_REQUIRED_FIELDS
+    if field not in DAYOA12_CONDITIONALLY_REQUIRED_FIELDS
+]
+
+DAYOA12_BYTE_EXACT_IDENTITY_FIELDS = (
+    SPECIMEN_ID,
+    SPECIMEN_EUID,
+    SAMPLEID,
+    SAMPLE_EUID,
+    ANALYSIS_UNIT_UID,
+    LIBRARY_EUID,
+    CUSTOMER_DELIVERY_ID,
+    EXTERNAL_SPECIMEN_ID,
+    EXTERNAL_SAMPLE_ID,
+    IDDNA_UID,
+)
+
+# DayOA 12.0.2 consumes these values after constructing its combined metadata,
+# but its strict libraries schema does not accept them as input columns.  Blank
+# source columns are therefore omitted from generated libraries.tsv files;
+# populated values must fail explicitly rather than being silently discarded.
+DAYOA12_UNSUPPORTED_LIBRARY_FIELDS = (
+    ULTIMA_SUBSAMPLE_PCT,
+    ONT_SUBSAMPLE_PCT,
+)
 
 RAW_SOURCE_SPECS = (
     (ILMN_R1_FQ, ILMN_R2_FQ, "ILMN_R1_PATH", "ILMN_R2_PATH"),
@@ -140,7 +197,7 @@ MOUNTED_READONLY_SOURCE_FIELDS = {
     field for raw_spec in RAW_SOURCE_SPECS for field in raw_spec[:2]
 } | set(ALIGNED_SOURCE_FIELDS)
 
-MANIFEST_UNITS_PASSTHROUGH_FIELDS = [
+MANIFEST_LIBRARY_PASSTHROUGH_FIELDS = [
     SAMPLEUSE,
     BWA_KMER,
     DEEP_MODEL,
@@ -163,7 +220,7 @@ MANIFEST_UNITS_PASSTHROUGH_FIELDS = [
 ]
 
 ALLOWED_MANIFEST_FIELDS = {
-    *MANIFEST_REQUIRED_FIELDS,
+    *DAYOA12_MANIFEST_REQUIRED_FIELDS,
     SAMPLESOURCE,
     SAMPLECLASS,
     BIOLOGICAL_SEX,
@@ -171,8 +228,6 @@ ALLOWED_MANIFEST_FIELDS = {
     PATH_TO_CONCORDANCE,
     CONCORDANCE_CONTROL_PATH,
     TRUTH_DATA_DIR,
-    R1_FQ,
-    R2_FQ,
     ILMN_R1_FQ,
     ILMN_R2_FQ,
     CG_R1_FQ,
@@ -221,14 +276,28 @@ ALLOWED_MANIFEST_FIELDS = {
     SAMPLEUSE,
     BWA_KMER,
     DEEP_MODEL,
+    SAMPLEID,
+    SPECIMEN_ID,
+    SPECIMEN_EUID,
+    SAMPLE_EUID,
+    ANALYSIS_UNIT_UID,
+    LIBRARY_EUID,
+    CUSTOMER_DELIVERY_ID,
+    SPECIMEN_TYPE,
+    EXTERNAL_SPECIMEN_ID,
+    ORDER_TYPE,
+    IDDNA_UID,
+    SPECIMEN_COMMENT,
+    SAMPLE_COMMENT,
+    LIBRARY_COMMENT,
+    SR_VCF_PATH,
+    LR_VCF_PATH,
+    AMPLIFICATION_TYPE,
+    ALIGNED_REF_UID,
+    MERGE_SINGLE,
 }
 
-LEGACY_SOURCE_ALIASES = {
-    R1_FQ: ILMN_R1_FQ,
-    R2_FQ: ILMN_R2_FQ,
-}
-
-UNITS_HEADER = [
+LIBRARY_BASE_HEADER = [
     "RUNID",
     "SAMPLEID",
     "EXPERIMENTID",
@@ -272,22 +341,52 @@ UNITS_HEADER = [
     ONT_BAM_SNV_CALLER,
 ]
 
-SAMPLES_HEADER = [
-    "SAMPLEID",
-    "SAMPLESOURCE",
-    "SAMPLECLASS",
-    "BIOLOGICAL_SEX",
+SPECIMENS_HEADER = [
+    SPECIMEN_ID,
+    SPECIMEN_EUID,
+    SAMPLESOURCE,
+    SPECIMEN_TYPE,
+    EXTERNAL_SPECIMEN_ID,
+    BIOLOGICAL_SEX,
+    N_X,
+    N_Y,
+    SPECIMEN_COMMENT,
+]
+
+DAYOA12_SAMPLES_HEADER = [
+    SAMPLEID,
+    SAMPLE_EUID,
+    SPECIMEN_ID,
+    SAMPLECLASS,
+    SAMPLE_TYPE,
+    SAMPLEUSE,
+    ORDER_TYPE,
     "CONCORDANCE_CONTROL_PATH",
     "IS_POSITIVE_CONTROL",
     "IS_NEGATIVE_CONTROL",
-    "SAMPLE_TYPE",
-    "TUM_NRM_SAMPLEID_MATCH",
-    "EXTERNAL_SAMPLE_ID",
-    "N_X",
-    "N_Y",
-    "TRUTH_DATA_DIR",
+    TUM_NRM_SAMPLEID_MATCH,
+    EXTERNAL_SAMPLE_ID,
+    IDDNA_UID,
+    TRUTH_DATA_DIR,
+    SAMPLE_COMMENT,
 ]
 
+LIBRARIES_HEADER = [
+    ANALYSIS_UNIT_UID,
+    LIBRARY_EUID,
+    CUSTOMER_DELIVERY_ID,
+    *[
+        column
+        for column in LIBRARY_BASE_HEADER
+        if column != SAMPLEUSE and column not in DAYOA12_UNSUPPORTED_LIBRARY_FIELDS
+    ],
+    "SR_VCF_PATH",
+    "LR_VCF_PATH",
+    "AMPLIFICATION_TYPE",
+    "ALIGNED_REF_UID",
+    "MERGE_SINGLE",
+    LIBRARY_COMMENT,
+]
 
 class CommandError(RuntimeError):
     """Raised when an external command fails."""
@@ -321,6 +420,16 @@ class SampleMetadata:
     n_x: str
     n_y: str
     external_sample_id: str
+    specimen_id: str = ""
+    specimen_euid: str = ""
+    sample_euid: str = ""
+    specimen_type: str = ""
+    external_specimen_id: str = ""
+    sample_use: str = ""
+    order_type: str = ""
+    iddna_uid: str = ""
+    specimen_comment: str = ""
+    sample_comment: str = ""
 
 
 @dataclass(frozen=True)
@@ -332,6 +441,10 @@ class UnitMetadata:
     seq_platform: str
     lane: str
     seqbc_id: str
+    analysis_unit_uid: str = ""
+    library_euid: str = ""
+    customer_delivery_id: str = ""
+    library_comment: str = ""
 
 
 @dataclass(frozen=True)
@@ -347,9 +460,10 @@ class ManifestRow:
     unit: UnitMetadata
     staging: StagingOptions
     sources: Mapping[str, str]
-    units_passthrough: Mapping[str, str]
+    library_passthrough: Mapping[str, str]
     original: Mapping[str, str]
     row_number: int = 0
+    manifest_contract: str = "dayoa12"
 
 
 @dataclass(frozen=True)
@@ -420,6 +534,7 @@ class S3RoleUris:
     reference_s3_uri: str
     control_data_s3_uri: str = ""
     stage_s3_uri: str = ""
+    fsx_s3_uri_maps: Tuple[Tuple[str, str], ...] = ()
 
 
 GIAB_TRUTH_SUFFIXES = (".bed", ".vcf.gz", ".vcf.gz.tbi")
@@ -438,6 +553,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("analysis_samples", help="Path to analysis_samples.tsv")
     parser.add_argument(
+        "--manifest-contract",
+        choices=("dayoa12",),
+        default="dayoa12",
+        help="DayOA 12 generated-manifest contract with persisted lineage identifiers.",
+    )
+    parser.add_argument(
         "--stage-target",
         default=ACTIVE_EXTERNAL_STAGE_ROOT,
         help="FSx staging base directory (default: %(default)s)",
@@ -445,7 +566,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--reference-s3-uri",
         required=True,
-        help="S3 URI (s3://bucket[/prefix]) mapped to /fsx/references",
+        help="S3 URI (s3://bucket[/prefix]) mapped to /fsx/references and /fsx/data",
     )
     parser.add_argument(
         "--control-data-s3-uri",
@@ -461,8 +582,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--fsx-s3-uri-map",
+        action="append",
+        default=[],
+        metavar="/fsx/prefix=s3://bucket/prefix",
+        help=(
+            "Explicit FSx-to-S3 mapping for mounted read-only subpaths. "
+            "Can be specified multiple times; longest prefix wins."
+        ),
+    )
+    parser.add_argument(
         "--config-dir",
-        help="Directory to place generated samples.tsv/units.tsv (default: TSV dir)",
+        help=(
+            "Directory for generated DayOA 12 manifests (default: TSV dir): "
+            "specimens.tsv, samples.tsv, and libraries.tsv."
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -504,7 +638,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--config-only",
         action="store_true",
         help=(
-            "Validate the manifest and write generated samples.tsv/units.tsv locally without "
+            "Validate the manifest and write generated manifests locally without "
             "uploading a remote stage or creating a staged-prefix DRA. All sample inputs must "
             "use pass_through or mounted_readonly."
         ),
@@ -623,12 +757,7 @@ def create_staged_prefix_mount(
 
 
 def headnode_visible_path(path: str) -> str:
-    if (
-        path == "/data"
-        or path.startswith("/data/")
-        or path == "/fsx/data"
-        or path.startswith("/fsx/data/")
-    ):
+    if path in {"/data", "/fsx/data"} or path.startswith(("/data/", "/fsx/data/")):
         raise CommandError("The /fsx/data namespace is not supported; use explicit role roots.")
     reject_retired_stage_path(path)
     return path
@@ -663,6 +792,13 @@ def validate_mount_id(value: str) -> str:
 
 
 def parse_mounted_run_dir_path(path: str, *, field: str) -> Tuple[str, str, Tuple[str, ...]]:
+    for root in ("/fsx/sequencing_run_data", "/sequencing_run_data"):
+        if path == root or path.startswith(root + "/"):
+            relative = path[len(root):].strip("/")
+            parts = tuple(relative.split("/")) if relative else ()
+            if any(part in {"", ".", ".."} for part in parts):
+                raise CommandError(f"{field}: invalid sequencing input path: {path}")
+            return root, "", parts
     for root in MOUNT_PATH_ROOTS:
         if path != root and not path.startswith(f"{root}/"):
             continue
@@ -866,12 +1002,19 @@ def is_headnode_visible_path(path: str) -> bool:
     return (
         path == "/fsx/references"
         or path.startswith("/fsx/references/")
+        or path == "/fsx/data"
+        or path.startswith("/fsx/data/")
         or path == "/fsx/control_data"
         or path.startswith("/fsx/control_data/")
         or path == "/fsx/staging"
         or path.startswith("/fsx/staging/")
+        or is_headnode_scratch_path(path)
         or is_mounted_run_dir_path(path)
     )
+
+
+def is_headnode_scratch_path(path: str) -> bool:
+    return any(path == root or path.startswith(f"{root}/") for root in SCRATCH_PATH_ROOTS)
 
 
 def _coerce_s3_role_uris(reference_s3_uri: str | S3RoleUris) -> S3RoleUris:
@@ -906,24 +1049,47 @@ def _join_s3_uri(base: str, relative: str) -> str:
     return f"{base}/{relative}" if relative else base
 
 
+def parse_fsx_s3_uri_maps(values: Optional[Sequence[str]]) -> Tuple[Tuple[str, str], ...]:
+    mappings: List[Tuple[str, str]] = []
+    for raw in values or []:
+        if "=" not in raw:
+            raise CommandError("--fsx-s3-uri-map must use /fsx/prefix=s3://bucket/prefix syntax.")
+        fsx_prefix, s3_uri = (part.strip() for part in raw.split("=", 1))
+        fsx_prefix = fsx_prefix.rstrip("/")
+        s3_uri = s3_uri.rstrip("/")
+        if not fsx_prefix.startswith("/fsx/"):
+            raise CommandError(f"--fsx-s3-uri-map FSx prefix must start with /fsx/: {raw}")
+        if not s3_uri.startswith("s3://"):
+            raise CommandError(f"--fsx-s3-uri-map S3 URI must start with s3://: {raw}")
+        mappings.append((fsx_prefix, s3_uri))
+    return tuple(sorted(mappings, key=lambda item: len(item[0]), reverse=True))
+
+
+def _explicit_mapped_s3_uri(path: str, roles: S3RoleUris) -> Optional[str]:
+    for fsx_prefix, s3_uri in roles.fsx_s3_uri_maps:
+        if path == fsx_prefix or path.startswith(f"{fsx_prefix}/"):
+            return _join_s3_uri(s3_uri, _role_relative(path, fsx_prefix))
+    return None
+
+
 def build_reference_uri(path: str, reference_s3_uri: str | S3RoleUris) -> str:
     roles = _coerce_s3_role_uris(reference_s3_uri)
     if is_mounted_run_dir_path(path):
         raise CommandError(
             f"Mounted run-directory paths are not static role-bucket objects: {path}"
         )
-    if (
-        path == "/data"
-        or path.startswith("/data/")
-        or path == "/fsx/data"
-        or path.startswith("/fsx/data/")
-    ):
+    if path in {"/data", "/fsx/data"} or path.startswith(("/data/", "/fsx/data/")):
         raise CommandError("The /fsx/data namespace is not supported; use explicit role roots.")
     if path == "/fsx/runtime_assets" or path.startswith("/fsx/runtime_assets/"):
         raise CommandError(
             "The /fsx/runtime_assets namespace is not supported; use /fsx/references/runtime_assets."
         )
     reject_retired_stage_path(path)
+    explicit_uri = _explicit_mapped_s3_uri(path, roles)
+    if explicit_uri:
+        return explicit_uri
+    if path == "/fsx/data" or path.startswith("/fsx/data/"):
+        return _join_s3_uri(roles.reference_s3_uri, _role_relative(path, "/fsx/data"))
     if path == "/fsx/references" or path.startswith("/fsx/references/"):
         return _join_s3_uri(roles.reference_s3_uri, _role_relative(path, "/fsx/references"))
     if path == "/fsx/control_data" or path.startswith("/fsx/control_data/"):
@@ -936,7 +1102,7 @@ def build_reference_uri(path: str, reference_s3_uri: str | S3RoleUris) -> str:
 def check_source_path(
     path: str,
     *,
-    reference_s3_uri: str,
+    reference_s3_uri: str | S3RoleUris,
     aws_env: Dict[str, str],
     debug: bool,
     allow_directory: bool = False,
@@ -949,6 +1115,8 @@ def check_source_path(
         return
     if is_mounted_run_dir_path(path):
         parse_mounted_run_dir_path(path, field="source path")
+        return
+    if is_headnode_scratch_path(path):
         return
     if is_headnode_visible_path(path):
         check_s3_path(
@@ -1008,6 +1176,16 @@ def normalise_identifier(value: str) -> str:
     if "/" in value or "\\" in value:
         raise CommandError(f"Identifier fields must not contain path separators: {value}")
     return value.replace("_", "-")
+
+
+def exact_source_identifier(value: str, *, field: str) -> str:
+    if not value:
+        raise CommandError(f"{field} must not be blank")
+    if value != value.strip():
+        raise CommandError(f"{field} must not have surrounding whitespace")
+    if "/" in value or "\\" in value:
+        raise CommandError(f"{field} must not contain path separators: {value}")
+    return value
 
 
 def normalise_run_id(value: str) -> str:
@@ -1258,6 +1436,10 @@ def source_copy_reference(source: str, *, reference_s3_uri: str) -> str:
         return source
     if is_mounted_run_dir_path(source):
         return headnode_visible_path(source)
+    if is_headnode_scratch_path(source):
+        raise CommandError(
+            f"Scratch source {source} is headnode-only; set {STAGE_DIRECTIVE}=pass_through."
+        )
     if is_headnode_visible_path(source):
         return build_reference_uri(source, reference_s3_uri)
     return os.path.expanduser(source)
@@ -2052,13 +2234,18 @@ def paired_fastq_path_lists(
     r1_field: str,
     r2_field: str,
     row_number: int,
+    require_r2: bool = True,
 ) -> Tuple[List[str], List[str]]:
     r1_paths = split_fastq_path_list(r1_value, field=r1_field)
     r2_paths = split_fastq_path_list(r2_value, field=r2_field)
     if not r1_paths and not r2_paths:
         return [], []
-    if not r1_paths or not r2_paths:
+    if require_r2 and (not r1_paths or not r2_paths):
         raise CommandError(f"Row {row_number} must populate both {r1_field} and {r2_field}.")
+    if not require_r2 and not r1_paths:
+        raise CommandError(f"Row {row_number} must populate {r1_field}.")
+    if not require_r2 and not r2_paths:
+        return r1_paths, []
     if len(r1_paths) != len(r2_paths):
         raise CommandError(
             f"Row {row_number} {r1_field}/{r2_field} comma-separated lists must have the "
@@ -2124,31 +2311,38 @@ def deduplicate_rows(rows: Sequence[Dict[str, str]], header: Sequence[str]) -> L
     return unique_rows
 
 
+def unique_entity_rows(
+    rows: Sequence[Dict[str, str]],
+    *,
+    key_field: str,
+    entity: str,
+) -> List[Dict[str, str]]:
+    by_key: Dict[str, Dict[str, str]] = {}
+    for row in rows:
+        key = row.get(key_field, "")
+        if not key:
+            raise CommandError(f"Generated {entity} row is missing {key_field}")
+        existing = by_key.get(key)
+        if existing is not None and existing != row:
+            raise CommandError(f"Generated {entity} rows conflict for {key_field}={key!r}")
+        by_key[key] = row
+    return [by_key[key] for key in sorted(by_key)]
+
+
 def _normalise_headnode_data_path(value: str) -> str:
-    if (
-        value == "/data"
-        or value.startswith("/data/")
-        or value == "/fsx/data"
-        or value.startswith("/fsx/data/")
-    ):
+    if value == "/data" or value.startswith("/data/"):
         raise CommandError("The /fsx/data namespace is not supported; use explicit role roots.")
     return value
 
 
-def normalise_units_paths(rows: Sequence[Dict[str, str]]) -> None:
+def normalise_library_paths(rows: Sequence[Dict[str, str]]) -> None:
     for row in rows:
         for field, value in list(row.items()):
             if not isinstance(value, str):
                 continue
             if "," in value:
                 parts = [part.strip() for part in value.split(",")]
-                if any(
-                    part.startswith("/data/")
-                    or part == "/data"
-                    or part.startswith("/fsx/data/")
-                    or part == "/fsx/data"
-                    for part in parts
-                ):
+                if any(part.startswith("/data/") or part == "/data" for part in parts):
                     row[field] = ",".join(_normalise_headnode_data_path(part) for part in parts)
                 continue
             row[field] = _normalise_headnode_data_path(value)
@@ -2159,17 +2353,27 @@ def normalize_manifest_row(
     *,
     row_number: int,
 ) -> Dict[str, str]:
-    normalized = {k: (v or "").strip() for k, v in row.items() if k}
-    for legacy_field, canonical_field in LEGACY_SOURCE_ALIASES.items():
-        legacy_value = normalized.get(legacy_field, "")
-        canonical_value = normalized.get(canonical_field, "")
-        if legacy_value and canonical_value and legacy_value != canonical_value:
+    return {k: (v or "").strip() for k, v in row.items() if k}
+
+
+def validate_raw_dayoa12_identities(row: Mapping[str, str], *, row_number: int) -> None:
+    for field in DAYOA12_BYTE_EXACT_IDENTITY_FIELDS:
+        raw = str(row.get(field) or "")
+        if raw and raw != raw.strip():
             raise CommandError(
-                f"Row {row_number} sets both {legacy_field} and {canonical_field} with different values."
+                f"Row {row_number} {field} contains surrounding whitespace; DayOA 12 identity "
+                "and delivery fields are byte-exact and are never silently rewritten"
             )
-        if legacy_value and not canonical_value:
-            normalized[canonical_field] = legacy_value
-    return normalized
+
+
+def validate_dayoa12_library_schema_fields(row: Mapping[str, str], *, row_number: int) -> None:
+    unsupported = [field for field in DAYOA12_UNSUPPORTED_LIBRARY_FIELDS if row.get(field)]
+    if unsupported:
+        raise CommandError(
+            f"Row {row_number} sets {', '.join(unsupported)}, but the DayOA 12.0.2 "
+            "libraries schema does not accept those columns. Leave them blank until "
+            "the pinned DayOA schema supports them."
+        )
 
 
 def raw_groups_present(row: Mapping[str, str]) -> List[Tuple[str, str, str, str]]:
@@ -2264,7 +2468,16 @@ def validate_manifest_row(
         raise CommandError(issues[0].message)
 
 
-def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) -> ManifestRow:
+def build_manifest_row(
+    normalized: Mapping[str, str],
+    *,
+    row_number: int = 0,
+    manifest_contract: str = "dayoa12",
+) -> ManifestRow:
+    if manifest_contract != "dayoa12":
+        raise CommandError("Only the DayOA 12 manifest contract is supported.")
+    source_sample_id = get_entry_value(normalized, SAMPLEID)
+    sample_id = exact_source_identifier(source_sample_id, field=SAMPLEID)
     sample_type = normalise_identifier(get_entry_value(normalized, SAMPLE_TYPE))
     sample_source = get_entry_value(normalized, SAMPLESOURCE) or sample_type
     sample_class = get_entry_value(normalized, SAMPLECLASS) or "research"
@@ -2278,7 +2491,7 @@ def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) ->
     if TUM_NRM_SAMPLEID_MATCH not in normalized:
         tum_nrm_sampleid_match = "na"
     sample = SampleMetadata(
-        sample_id=normalise_identifier(get_entry_value(normalized, SAMPLE_ID)),
+        sample_id=sample_id,
         sample_type=sample_type,
         sample_source=sample_source,
         sample_class=sample_class,
@@ -2290,6 +2503,16 @@ def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) ->
         n_x=n_x,
         n_y=n_y,
         external_sample_id=get_entry_value(normalized, EXTERNAL_SAMPLE_ID) or "na",
+        specimen_id=get_entry_value(normalized, SPECIMEN_ID),
+        specimen_euid=get_entry_value(normalized, SPECIMEN_EUID),
+        sample_euid=get_entry_value(normalized, SAMPLE_EUID),
+        specimen_type=get_entry_value(normalized, SPECIMEN_TYPE),
+        external_specimen_id=get_entry_value(normalized, EXTERNAL_SPECIMEN_ID),
+        sample_use=get_entry_value(normalized, SAMPLEUSE),
+        order_type=get_entry_value(normalized, ORDER_TYPE),
+        iddna_uid=get_entry_value(normalized, IDDNA_UID),
+        specimen_comment=get_entry_value(normalized, SPECIMEN_COMMENT),
+        sample_comment=get_entry_value(normalized, SAMPLE_COMMENT),
     )
     vendor = canonical_manifest_seq_vendor(get_entry_value(normalized, SEQ_VENDOR))
     ont_fastq_prefix = get_entry_value(normalized, ONT_FASTQ_PREFIX)
@@ -2312,6 +2535,10 @@ def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) ->
             get_entry_value(normalized, ONT_FLOWCELL_ID) or get_entry_value(normalized, LANE)
         ),
         seqbc_id=ont_tag or normalise_identifier(get_entry_value(normalized, SEQBC_ID)),
+        analysis_unit_uid=get_entry_value(normalized, ANALYSIS_UNIT_UID),
+        library_euid=get_entry_value(normalized, LIBRARY_EUID),
+        customer_delivery_id=get_entry_value(normalized, CUSTOMER_DELIVERY_ID),
+        library_comment=get_entry_value(normalized, LIBRARY_COMMENT),
     )
     staging = StagingOptions(
         stage_directive=normalize_stage_directive(get_entry_value(normalized, STAGE_DIRECTIVE)),
@@ -2340,9 +2567,9 @@ def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) ->
             ROCHE_BAM,
         }
     }
-    units_passthrough = {
+    library_passthrough = {
         field: get_entry_value(normalized, field)
-        for field in MANIFEST_UNITS_PASSTHROUGH_FIELDS
+        for field in MANIFEST_LIBRARY_PASSTHROUGH_FIELDS
         if get_entry_value(normalized, field)
     }
     return ManifestRow(
@@ -2350,9 +2577,10 @@ def build_manifest_row(normalized: Mapping[str, str], *, row_number: int = 0) ->
         unit=unit,
         staging=staging,
         sources=sources,
-        units_passthrough=units_passthrough,
+        library_passthrough=library_passthrough,
         original=dict(normalized),
         row_number=row_number,
+        manifest_contract=manifest_contract,
     )
 
 
@@ -2362,7 +2590,10 @@ def load_manifest_rows(
     reference_s3_uri: str,
     aws_env: Dict[str, str],
     debug: bool,
+    manifest_contract: str = "dayoa12",
 ) -> List[ManifestRow]:
+    if manifest_contract != "dayoa12":
+        raise CommandError("Only the DayOA 12 manifest contract is supported.")
     rows: List[ManifestRow] = []
     with analysis_samples.open(newline="") as ff:
         reader = csv.DictReader(ff, delimiter="\t")
@@ -2374,16 +2605,27 @@ def load_manifest_rows(
             raise CommandError(
                 "Unknown columns in analysis samples manifest: " + ", ".join(unknown_fields)
             )
-        missing_fields = [field for field in MANIFEST_REQUIRED_FIELDS if field not in header_fields]
+        required_fields = DAYOA12_MANIFEST_REQUIRED_FIELDS
+        missing_fields = [field for field in required_fields if field not in header_fields]
         if missing_fields:
             raise CommandError(f"Missing required columns: {', '.join(missing_fields)}")
 
         for row_number, row in enumerate(reader, start=2):
             if not row:
                 continue
+            validate_raw_dayoa12_identities(row, row_number=row_number)
             normalized = normalize_manifest_row(row, row_number=row_number)
             if not any(normalized.values()):
                 continue
+            blank_required = [
+                field for field in DAYOA12_NONBLANK_REQUIRED_FIELDS if not normalized.get(field)
+            ]
+            if blank_required:
+                raise CommandError(
+                    "DayOA 12 source manifests require explicit nonblank values; blank "
+                    f"columns: {', '.join(blank_required)}. DYEC does not infer identifiers."
+                )
+            validate_dayoa12_library_schema_fields(normalized, row_number=row_number)
             validate_manifest_row(
                 normalized,
                 row_number=row_number,
@@ -2391,8 +2633,15 @@ def load_manifest_rows(
                 aws_env=aws_env,
                 debug=debug,
             )
-            rows.append(build_manifest_row(normalized, row_number=row_number))
+            rows.append(
+                build_manifest_row(
+                    normalized,
+                    row_number=row_number,
+                    manifest_contract=manifest_contract,
+                )
+            )
 
+    validate_dayoa12_lineage(rows)
     return rows
 
 
@@ -2404,7 +2653,7 @@ def _row_issue(
     path: str = "",
     message: str,
 ) -> PrecheckIssue:
-    sample_id = normalise_identifier(get_entry_value(normalized, SAMPLE_ID)) or "na"
+    sample_id = get_entry_value(normalized, SAMPLEID) or "na"
     run_id = normalise_run_id(get_entry_value(normalized, RUN_ID)) or "na"
     message = re.sub(rf"^Row {row_number}\s+", "", message).strip()
     return PrecheckIssue(
@@ -2440,6 +2689,110 @@ def _issue_from_exception(
         path=path,
         message=message,
     )
+
+
+def _require_consistent_entity(
+    records: Dict[str, Dict[str, str]],
+    *,
+    key: str,
+    row: Dict[str, str],
+    entity: str,
+) -> None:
+    value = row[key]
+    existing = records.get(value)
+    if existing is not None and existing != row:
+        raise CommandError(f"Conflicting {entity} metadata for {key}={value!r}")
+    records[value] = row
+
+
+def build_specimens_rows(rows: Sequence[ManifestRow]) -> List[Dict[str, str]]:
+    specimens: Dict[str, Dict[str, str]] = {}
+    for entry in rows:
+        row = {
+            SPECIMEN_ID: entry.sample.specimen_id,
+            SPECIMEN_EUID: entry.sample.specimen_euid,
+            SAMPLESOURCE: entry.sample.sample_source,
+            SPECIMEN_TYPE: entry.sample.specimen_type,
+            EXTERNAL_SPECIMEN_ID: entry.sample.external_specimen_id,
+            BIOLOGICAL_SEX: entry.sample.biological_sex,
+            N_X: entry.sample.n_x,
+            N_Y: entry.sample.n_y,
+            SPECIMEN_COMMENT: entry.sample.specimen_comment,
+        }
+        _require_consistent_entity(
+            specimens,
+            key=SPECIMEN_ID,
+            row=row,
+            entity="specimen",
+        )
+    return [specimens[key] for key in sorted(specimens)]
+
+
+def validate_dayoa12_lineage(rows: Sequence[ManifestRow]) -> None:
+    specimen_euids: Dict[str, str] = {}
+    sample_euids: Dict[str, str] = {}
+    library_euids: Dict[str, str] = {}
+    sample_specimens: Dict[str, str] = {}
+    analysis_units: Dict[str, str] = {}
+    delivery_ids: Dict[str, str] = {}
+    for entry in rows:
+        for field, value in (
+            (SPECIMEN_ID, entry.sample.specimen_id),
+            (SAMPLEID, entry.sample.sample_id),
+        ):
+            exact_source_identifier(value, field=field)
+        for field, value in (
+            (SPECIMEN_EUID, entry.sample.specimen_euid),
+            (SAMPLE_EUID, entry.sample.sample_euid),
+            (ANALYSIS_UNIT_UID, entry.unit.analysis_unit_uid),
+            (LIBRARY_EUID, entry.unit.library_euid),
+        ):
+            if value:
+                exact_source_identifier(value, field=field)
+        identities = (
+            ("specimen", entry.sample.specimen_euid, entry.sample.specimen_id, specimen_euids),
+            ("sample", entry.sample.sample_euid, entry.sample.sample_id, sample_euids),
+            ("library", entry.unit.library_euid, entry.unit.analysis_unit_uid, library_euids),
+        )
+        for entity, euid, key, seen in identities:
+            if not euid:
+                continue
+            existing = seen.get(euid)
+            if existing is not None and existing != key:
+                raise CommandError(
+                    f"{entity} EUID {euid!r} is assigned to multiple identifiers: "
+                    f"{existing!r}, {key!r}"
+                )
+            seen[euid] = key
+        delivery_id = entry.unit.customer_delivery_id
+        if delivery_id:
+            exact_source_identifier(delivery_id, field=CUSTOMER_DELIVERY_ID)
+            delivery_owner = (
+                entry.unit.analysis_unit_uid
+                or entry.unit.library_euid
+                or f"{entry.sample.sample_id}:{entry.row_number}"
+            )
+            existing_delivery = delivery_ids.get(delivery_id)
+            if existing_delivery is not None and existing_delivery != delivery_owner:
+                raise CommandError(
+                    f"CUSTOMER_DELIVERY_ID {delivery_id!r} is assigned to multiple "
+                    f"library rows: {existing_delivery!r}, {delivery_owner!r}"
+                )
+            delivery_ids[delivery_id] = delivery_owner
+        existing_specimen = sample_specimens.get(entry.sample.sample_id)
+        if existing_specimen is not None and existing_specimen != entry.sample.specimen_id:
+            raise CommandError(
+                f"SAMPLEID {entry.sample.sample_id!r} references multiple SPECIMEN_ID values"
+            )
+        sample_specimens[entry.sample.sample_id] = entry.sample.specimen_id
+        if entry.unit.analysis_unit_uid:
+            existing_library = analysis_units.get(entry.unit.analysis_unit_uid)
+            if existing_library is not None and existing_library != entry.unit.library_euid:
+                raise CommandError(
+                    f"ANALYSIS_UNIT_UID {entry.unit.analysis_unit_uid!r} references multiple "
+                    "LIBRARY_EUID values"
+                )
+            analysis_units[entry.unit.analysis_unit_uid] = entry.unit.library_euid
 
 
 def collect_manifest_row_issues(
@@ -2538,8 +2891,23 @@ def collect_manifest_row_issues(
 
     if directive == "mounted_readonly":
         expected_mount_id = ""
+        shared = any(
+            path.startswith("/fsx/sequencing_run_data/") or path.startswith("/sequencing_run_data/")
+            for _field, path in mounted_readonly_source_paths(normalized)
+        )
         try:
-            expected_mount_id = validate_mount_id(get_entry_value(normalized, MOUNT_ID))
+            if shared:
+                if get_entry_value(normalized, MOUNT_ID):
+                    raise CommandError("Shared sequencing inputs do not use a per-run MOUNT_ID.")
+                if get_entry_value(normalized, MOUNT_FSX_PATH).rstrip("/") != "/fsx/sequencing_run_data":
+                    raise CommandError("Shared sequencing inputs require MOUNT_FSX_PATH=/fsx/sequencing_run_data/.")
+                from daylily_ec.sequencing_data import normalize_sequencing_uri
+                try:
+                    normalize_sequencing_uri(get_entry_value(normalized, MOUNT_SOURCE_S3_URI))
+                except ValueError as exc:
+                    raise CommandError(str(exc)) from exc
+            else:
+                expected_mount_id = validate_mount_id(get_entry_value(normalized, MOUNT_ID))
         except CommandError as exc:
             add_issue(MOUNT_ID, str(exc), get_entry_value(normalized, MOUNT_ID))
 
@@ -2583,7 +2951,7 @@ def collect_manifest_row_issues(
                 ont_fastq_prefix,
             )
 
-        if expected_mount_id:
+        if expected_mount_id or shared:
             for field, path in mounted_readonly_source_paths(normalized):
                 try:
                     require_mounted_source_path(
@@ -2637,17 +3005,21 @@ def collect_manifest_row_issues(
                 r1_field=r1_field,
                 r2_field=r2_field,
                 row_number=row_number,
+                require_r2=r1_field != ONT_R1_FQ,
             )
-            if len(r1_paths) > 1 and (r1_field, r2_field) != (ILMN_R1_FQ, ILMN_R2_FQ):
+            if len(r1_paths) > 1 and (r1_field, r2_field) not in {
+                (ILMN_R1_FQ, ILMN_R2_FQ),
+                (ONT_R1_FQ, ONT_R2_FQ),
+            }:
                 add_issue(
                     f"{r1_field}/{r2_field}",
                     (
-                        f"Row {row_number} comma-separated FASTQ lists are only supported for "
-                        f"{ILMN_R1_FQ}/{ILMN_R2_FQ}."
+                        f"Row {row_number} comma-separated FASTQ lists are only supported "
+                        f"for {ILMN_R1_FQ}/{ILMN_R2_FQ} or {ONT_R1_FQ}/{ONT_R2_FQ}."
                     ),
                     r1_value,
                 )
-            if len(r1_paths) > 1:
+            if len(r1_paths) > 1 and r2_paths:
                 try:
                     validate_fastq_pair_order(
                         r1_paths,
@@ -2658,13 +3030,41 @@ def collect_manifest_row_issues(
                     )
                 except CommandError as exc:
                     add_issue(f"{r1_field}/{r2_field}", str(exc), r1_value)
+            if r1_field == ONT_R1_FQ and not r2_paths and directive != "pass_through":
+                add_issue(
+                    f"{r1_field}/{r2_field}",
+                    (
+                        f"Row {row_number} uses single-end ONT raw FASTQ; "
+                        f"set {STAGE_DIRECTIVE}=pass_through or use {ONT_FASTQ_PREFIX} "
+                        "for staged ONT shards."
+                    ),
+                    r1_value,
+                )
         except CommandError as exc:
             r1_paths = [r1_value] if r1_value else []
             r2_paths = [r2_value] if r2_value else []
             add_issue(f"{r1_field}/{r2_field}", str(exc), r1_value or r2_value)
         for source_path in r1_paths:
+            if is_headnode_scratch_path(source_path) and directive != "pass_through":
+                add_issue(
+                    r1_field,
+                    (
+                        f"Row {row_number} uses scratch source {source_path}; "
+                        f"set {STAGE_DIRECTIVE}=pass_through for /fsx/scratch inputs."
+                    ),
+                    source_path,
+                )
             maybe_check_source_path(r1_field, source_path)
         for source_path in r2_paths:
+            if is_headnode_scratch_path(source_path) and directive != "pass_through":
+                add_issue(
+                    r2_field,
+                    (
+                        f"Row {row_number} uses scratch source {source_path}; "
+                        f"set {STAGE_DIRECTIVE}=pass_through for /fsx/scratch inputs."
+                    ),
+                    source_path,
+                )
             maybe_check_source_path(r2_field, source_path)
         if directive == "pass_through":
             for field, value in (
@@ -3042,7 +3442,7 @@ def _precheck_manifest_groups(rows: Sequence[ManifestRow]) -> List[PrecheckIssue
                 _row_issue(
                     row.original,
                     row_number=row.row_number or 0,
-                    field=SAMPLE_ID,
+                    field=SAMPLEID,
                     path=sample_id,
                     message=f"Duplicate SAMPLEID with conflicting metadata: {sample_id}",
                 )
@@ -3058,7 +3458,10 @@ def precheck_manifest(
     reference_s3_uri: str,
     aws_env: Dict[str, str],
     debug: bool,
+    manifest_contract: str = "dayoa12",
 ) -> Tuple[PrecheckReport, List[ManifestRow]]:
+    if manifest_contract != "dayoa12":
+        raise CommandError("Only the DayOA 12 manifest contract is supported.")
     rows: List[ManifestRow] = []
     issues: List[PrecheckIssue] = []
     samples_checked: set[str] = set()
@@ -3084,7 +3487,8 @@ def precheck_manifest(
 
         header_fields = [field.strip() for field in reader.fieldnames if field and field.strip()]
         unknown_fields = sorted(set(header_fields) - ALLOWED_MANIFEST_FIELDS)
-        missing_fields = [field for field in MANIFEST_REQUIRED_FIELDS if field not in header_fields]
+        required_fields = DAYOA12_MANIFEST_REQUIRED_FIELDS
+        missing_fields = [field for field in required_fields if field not in header_fields]
         for field_group, message in (
             (unknown_fields, "Unknown columns in analysis samples manifest"),
             (missing_fields, "Missing required columns"),
@@ -3109,6 +3513,7 @@ def precheck_manifest(
             if not row:
                 continue
             try:
+                validate_raw_dayoa12_identities(row, row_number=row_number)
                 normalized = normalize_manifest_row(row, row_number=row_number)
             except CommandError as exc:
                 placeholder = {key: value or "" for key, value in row.items() if key}
@@ -3124,8 +3529,39 @@ def precheck_manifest(
             if not any(normalized.values()):
                 continue
 
+            blank_required = [
+                field for field in DAYOA12_NONBLANK_REQUIRED_FIELDS if not normalized.get(field)
+            ]
+            if blank_required:
+                issues.append(
+                    _row_issue(
+                        normalized,
+                        row_number=row_number,
+                        field=blank_required[0],
+                        message=(
+                            "DayOA 12 source manifests require explicit nonblank values; "
+                            f"blank columns: {', '.join(blank_required)}. Use "
+                            "`dayoa migrate-manifests` with a reviewed identity map; DYEC "
+                            "does not infer identifiers."
+                        ),
+                    )
+                )
+                continue
+            try:
+                validate_dayoa12_library_schema_fields(normalized, row_number=row_number)
+            except CommandError as exc:
+                issues.append(
+                    _issue_from_exception(
+                        normalized,
+                        row_number=row_number,
+                        default_field="libraries schema",
+                        exc=exc,
+                    )
+                )
+                continue
+
             rows_checked += 1
-            sample_id = normalise_identifier(get_entry_value(normalized, SAMPLE_ID))
+            sample_id = get_entry_value(normalized, SAMPLEID)
             if sample_id:
                 samples_checked.add(sample_id)
 
@@ -3232,7 +3668,13 @@ def precheck_manifest(
                 continue
 
             try:
-                rows.append(build_manifest_row(normalized, row_number=row_number))
+                rows.append(
+                    build_manifest_row(
+                        normalized,
+                        row_number=row_number,
+                        manifest_contract=manifest_contract,
+                    )
+                )
             except CommandError as exc:
                 issues.append(
                     _issue_from_exception(
@@ -3244,6 +3686,20 @@ def precheck_manifest(
                 )
 
     issues.extend(_precheck_manifest_groups(rows))
+    if not issues:
+        try:
+            validate_dayoa12_lineage(rows)
+        except CommandError as exc:
+            issues.append(
+                PrecheckIssue(
+                    row_number=1,
+                    sample_id="na",
+                    run_id="na",
+                    field="lineage",
+                    path=str(analysis_samples),
+                    message=str(exc),
+                )
+            )
     report = PrecheckReport(
         rows_checked=rows_checked,
         samples_checked=len(samples_checked),
@@ -3280,7 +3736,7 @@ def format_precheck_failure(report: PrecheckReport) -> str:
     for issue in report.issues:
         grouped[(issue.row_number, issue.sample_id, issue.run_id)].append(issue)
     for row_number, sample_id, run_id in sorted(grouped):
-        lines.append(f"- row {row_number}; SAMPLE_ID={sample_id}; RUN_ID={run_id}")
+        lines.append(f"- row {row_number}; SAMPLEID={sample_id}; RUN_ID={run_id}")
         for issue in grouped[(row_number, sample_id, run_id)]:
             path_suffix = f"; path={issue.path}" if issue.path else ""
             lines.append(f"  - field={issue.field}{path_suffix}: {issue.message}")
@@ -3350,7 +3806,9 @@ def detect_manifest_data_modes(analysis_samples: Path) -> List[str]:
             raise CommandError(
                 "Unknown columns in analysis samples manifest: " + ", ".join(unknown_fields)
             )
-        missing_fields = [field for field in MANIFEST_REQUIRED_FIELDS if field not in header_fields]
+        missing_fields = [
+            field for field in DAYOA12_MANIFEST_REQUIRED_FIELDS if field not in header_fields
+        ]
         if missing_fields:
             raise CommandError(f"Missing required columns: {', '.join(missing_fields)}")
 
@@ -3448,20 +3906,25 @@ def emit_single_raw_group(
         r1_field=r1_field,
         r2_field=r2_field,
         row_number=row.row_number,
+        require_r2=r1_field != ONT_R1_FQ,
     )
     if len(r1_paths) > 1:
-        if (r1_field, r2_field) != (ILMN_R1_FQ, ILMN_R2_FQ):
+        if (r1_field, r2_field) not in {
+            (ILMN_R1_FQ, ILMN_R2_FQ),
+            (ONT_R1_FQ, ONT_R2_FQ),
+        }:
             raise CommandError(
-                f"Row {row.row_number} comma-separated FASTQ lists are only supported for "
-                f"{ILMN_R1_FQ}/{ILMN_R2_FQ}."
+                f"Row {row.row_number} comma-separated FASTQ lists are only supported "
+                f"for {ILMN_R1_FQ}/{ILMN_R2_FQ} or {ONT_R1_FQ}/{ONT_R2_FQ}."
             )
-        validate_fastq_pair_order(
-            r1_paths,
-            r2_paths,
-            row_number=row.row_number,
-            r1_field=r1_field,
-            r2_field=r2_field,
-        )
+        if r2_paths:
+            validate_fastq_pair_order(
+                r1_paths,
+                r2_paths,
+                row_number=row.row_number,
+                r1_field=r1_field,
+                r2_field=r2_field,
+            )
     if row.staging.stage_directive in {"pass_through", "mounted_readonly"}:
         for path in r1_paths:
             require_headnode_visible_path(path, field=r1_field)
@@ -3469,7 +3932,9 @@ def emit_single_raw_group(
             require_headnode_visible_path(path, field=r2_field)
         return {
             unit_r1_field: ",".join(headnode_visible_path(path) for path in r1_paths),
-            unit_r2_field: ",".join(headnode_visible_path(path) for path in r2_paths),
+            unit_r2_field: (
+                ",".join(headnode_visible_path(path) for path in r2_paths) if r2_paths else "na"
+            ),
         }, []
     if len(r1_paths) > 1:
         remote_r1_paths: List[str] = []
@@ -3533,14 +3998,14 @@ def emit_aligned_source(
     return headnode_visible_path(source), []
 
 
-def build_units_row_from_manifest(
+def build_library_row_from_manifest(
     row: ManifestRow,
     *,
     lane_id: str,
     source_values: Mapping[str, str],
 ) -> Dict[str, str]:
-    units_row = {column: "" for column in UNITS_HEADER}
-    units_row.update(
+    libraries_row = {column: "" for column in LIBRARIES_HEADER}
+    libraries_row.update(
         {
             "RUNID": row.unit.run_id,
             "SAMPLEID": row.sample.sample_id,
@@ -3551,17 +4016,30 @@ def build_units_row_from_manifest(
             "SEQ_VENDOR": row.unit.seq_vendor,
             "SEQ_PLATFORM": row.unit.seq_platform,
             "SUBSAMPLE_PCT": row.staging.subsample_pct,
-            "SAMPLEUSE": row.units_passthrough.get(SAMPLEUSE)
-            or ("posControl" if row.sample.is_pos_ctrl == "true" else "sample"),
-            "BWA_KMER": row.units_passthrough.get(BWA_KMER) or "19",
+            "BWA_KMER": row.library_passthrough.get(BWA_KMER) or "19",
         }
     )
-    for field in MANIFEST_UNITS_PASSTHROUGH_FIELDS:
-        value = row.units_passthrough.get(field, "")
+    libraries_row.update(
+        {
+            ANALYSIS_UNIT_UID: row.unit.analysis_unit_uid,
+            LIBRARY_EUID: row.unit.library_euid,
+            CUSTOMER_DELIVERY_ID: row.unit.customer_delivery_id,
+            LIBRARY_COMMENT: row.unit.library_comment,
+            "SR_VCF_PATH": get_entry_value(row.original, "SR_VCF_PATH"),
+            "LR_VCF_PATH": get_entry_value(row.original, "LR_VCF_PATH"),
+            "AMPLIFICATION_TYPE": get_entry_value(row.original, "AMPLIFICATION_TYPE"),
+            "ALIGNED_REF_UID": get_entry_value(row.original, "ALIGNED_REF_UID"),
+            "MERGE_SINGLE": get_entry_value(row.original, "MERGE_SINGLE"),
+        }
+    )
+    for field in MANIFEST_LIBRARY_PASSTHROUGH_FIELDS:
+        if field == SAMPLEUSE:
+            continue
+        value = row.library_passthrough.get(field, "")
         if value:
-            units_row[field] = value
-    units_row.update(source_values)
-    return units_row
+            libraries_row[field] = value
+    libraries_row.update(source_values)
+    return libraries_row
 
 
 def build_samples_row(
@@ -3570,19 +4048,21 @@ def build_samples_row(
     concordance_path: str,
 ) -> Dict[str, str]:
     return {
-        "SAMPLEID": row.sample.sample_id,
-        "SAMPLESOURCE": row.sample.sample_source,
-        "SAMPLECLASS": row.sample.sample_class,
-        "BIOLOGICAL_SEX": row.sample.biological_sex,
+        SAMPLEID: row.sample.sample_id,
+        SAMPLE_EUID: row.sample.sample_euid,
+        SPECIMEN_ID: row.sample.specimen_id,
+        SAMPLECLASS: row.sample.sample_class,
+        SAMPLE_TYPE: row.sample.sample_type,
+        SAMPLEUSE: row.sample.sample_use,
+        ORDER_TYPE: row.sample.order_type,
         "CONCORDANCE_CONTROL_PATH": concordance_path,
         "IS_POSITIVE_CONTROL": row.sample.is_pos_ctrl,
         "IS_NEGATIVE_CONTROL": row.sample.is_neg_ctrl,
-        "SAMPLE_TYPE": row.sample.sample_type,
-        "TUM_NRM_SAMPLEID_MATCH": row.sample.tum_nrm_sampleid_match,
-        "EXTERNAL_SAMPLE_ID": row.sample.external_sample_id or "na",
-        "N_X": row.sample.n_x,
-        "N_Y": row.sample.n_y,
+        TUM_NRM_SAMPLEID_MATCH: row.sample.tum_nrm_sampleid_match,
+        EXTERNAL_SAMPLE_ID: row.sample.external_sample_id,
+        IDDNA_UID: row.sample.iddna_uid,
         "TRUTH_DATA_DIR": concordance_path,
+        SAMPLE_COMMENT: row.sample.sample_comment,
     }
 
 
@@ -3600,7 +4080,7 @@ def process_samples(
         grouped_rows[merge_grouping_key(row)].append(row)
 
     samples_rows: Dict[str, Dict[str, str]] = {}
-    units_rows: List[Dict[str, str]] = []
+    library_rows: List[Dict[str, str]] = []
     created_files: List[str] = []
     run_ids: set[str] = set()
     sample_concordance_sources: Dict[str, str] = {}
@@ -3684,8 +4164,8 @@ def process_samples(
                 concordance_s3=concordance_s3,
             )
             created_files.extend(staged_concordance_files)
-            units_rows.append(
-                build_units_row_from_manifest(
+            library_rows.append(
+                build_library_row_from_manifest(
                     manifest_for_units,
                     lane_id=lane_id,
                     source_values=source_values,
@@ -3781,7 +4261,7 @@ def process_samples(
                     PB_BAM,
                     (
                         (".csi",)
-                        if get_entry_value(entry.units_passthrough, PB_BAM_ALIGNER).lower() == "pb"
+                        if get_entry_value(entry.library_passthrough, PB_BAM_ALIGNER).lower() == "pb"
                         else ()
                     ),
                 ),
@@ -3823,8 +4303,8 @@ def process_samples(
             )
             created_files.extend(staged_concordance_files)
 
-            units_rows.append(
-                build_units_row_from_manifest(
+            library_rows.append(
+                build_library_row_from_manifest(
                     entry,
                     lane_id=ont_plan.flowcell_id if ont_plan else entry.unit.lane,
                     source_values=source_values,
@@ -3840,135 +4320,20 @@ def process_samples(
             run_ids.add(ont_plan.run_id if ont_plan else entry.unit.run_id)
 
     sorted_samples = [samples_rows[sample_id] for sample_id in sorted(samples_rows.keys())]
-    return sorted_samples, units_rows, sorted(created_files), sorted(run_ids)
+    return sorted_samples, library_rows, sorted(created_files), sorted(run_ids)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
-    analysis_samples = Path(args.analysis_samples).expanduser().resolve()
-    if not analysis_samples.exists():
-        raise CommandError(f"Analysis samples TSV not found: {analysis_samples}")
+    """Reject the retired multi-TSV staging interface."""
 
-    aws_config = AwsConfig(profile=ensure_profile(args.profile), region=args.region)
-    aws_env = build_aws_env(aws_config)
-
-    s3_role_uris = S3RoleUris(
-        reference_s3_uri=args.reference_s3_uri,
-        control_data_s3_uri=args.control_data_s3_uri,
-        stage_s3_uri=args.stage_s3_uri,
+    print(
+        "The multi-TSV sample staging interface has been removed. "
+        "Use one dayoa.analysis_inputs.v1 controller_analysis_units_inputs.json with dyec catalog "
+        "prepare-inputs/launch --inputs-json. Upstream source ingestion is "
+        "separate from the workflow input contract.",
+        file=sys.stderr,
     )
-    stage = build_stage_paths(args.stage_target, args.stage_s3_uri)
-    run_metric_specs = parse_run_metric_staging_specs(args.run_metric_staging)
-    precheck_report, prechecked_rows = precheck_manifest(
-        analysis_samples,
-        reference_s3_uri=s3_role_uris,
-        aws_env=aws_env,
-        debug=args.debug,
-    )
-    if precheck_report.issues:
-        print(format_precheck_failure(precheck_report), file=sys.stderr)
-        return 1
-    print(format_precheck_success(precheck_report))
-    run_metric_files = precheck_run_metrics(
-        run_metric_specs,
-        reference_s3_uri=s3_role_uris,
-        aws_env=aws_env,
-        debug=args.debug,
-    )
-    if run_metric_specs:
-        print(format_run_metric_precheck_success(run_metric_specs, run_metric_files))
-    if args.precheck_only:
-        return 0
-
-    if args.config_only:
-        if run_metric_specs:
-            print(
-                "--config-only cannot be used with --run-metric-staging; run metrics require a remote stage.",
-                file=sys.stderr,
-            )
-            return 1
-        stage_data_rows = [
-            row.row_number for row in prechecked_rows if row.staging.stage_directive == "stage_data"
-        ]
-        if stage_data_rows:
-            print(
-                "--config-only requires all rows to use STAGE_DIRECTIVE=pass_through or "
-                f"mounted_readonly; stage_data rows: {stage_data_rows}.",
-                file=sys.stderr,
-            )
-            return 1
-
-    if not args.config_only:
-        ensure_remote_stage_writable(stage, aws_env=aws_env, debug=args.debug)
-
-    samples_rows, units_rows, created_files, _run_ids = process_samples(
-        analysis_samples,
-        stage,
-        reference_s3_uri=s3_role_uris,
-        aws_env=aws_env,
-        debug=args.debug,
-        rows=prechecked_rows,
-    )
-    created_files.extend(
-        stage_run_metrics(
-            run_metric_files,
-            stage,
-            reference_s3_uri=s3_role_uris,
-            aws_env=aws_env,
-            debug=args.debug,
-        )
-    )
-
-    timestamp = stage.remote_stage_name.replace("remote_stage_", "")
-    samples_filename = f"{timestamp}_samples.tsv"
-    units_filename = f"{timestamp}_units.tsv"
-
-    if args.config_dir:
-        config_dir = Path(args.config_dir).expanduser()
-    else:
-        config_dir = analysis_samples.parent
-
-    samples_path = config_dir / samples_filename
-    units_path = config_dir / units_filename
-    unique_samples_rows = deduplicate_rows(samples_rows, SAMPLES_HEADER)
-    normalise_units_paths(units_rows)
-
-    write_tsv(samples_path, SAMPLES_HEADER, unique_samples_rows)
-    write_tsv(units_path, UNITS_HEADER, units_rows)
-
-    if args.config_only:
-        print("Generated configuration files:")
-        print(f"  samples.tsv -> {samples_path}")
-        print(f"  units.tsv   -> {units_path}")
-        return 0
-
-    remote_samples_path = f"{stage.remote_s3_stage}/{samples_filename}"
-    remote_units_path = f"{stage.remote_s3_stage}/{units_filename}"
-
-    aws_copy(str(samples_path), remote_samples_path, aws_env=aws_env, debug=args.debug)
-    aws_copy(str(units_path), remote_units_path, aws_env=aws_env, debug=args.debug)
-
-    staging_mount = create_staged_prefix_mount(
-        stage,
-        cluster_name=args.cluster_name,
-        fsx_file_system_id=args.fsx_file_system_id,
-        profile=aws_config.profile,
-        region=aws_config.region,
-        timeout_seconds=args.staging_mount_timeout_seconds,
-    )
-
-    print("Remote staging completed successfully.")
-    print(f"Remote FSx stage directory: {headnode_visible_path(stage.remote_fsx_stage)}")
-    if staging_mount is not None:
-        print(f"Staging DRA: {staging_mount.association_id}")
-        print(f"Staging DRA lifecycle: {staging_mount.lifecycle}")
-    print(f"Staged files ({len(created_files)}):")
-    for path in created_files:
-        print(f"  {headnode_visible_path(path)}")
-    print("Generated configuration files:")
-    print(f"  samples.tsv -> {remote_samples_path}")
-    print(f"  units.tsv   -> {remote_units_path}")
-    return 0
+    return 2
 
 
 if __name__ == "__main__":  # pragma: no cover - manual execution

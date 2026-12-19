@@ -87,27 +87,44 @@ class EphemeralClusterConfig(BaseModel):
 class ConfigFile(BaseModel):
     """Root model wrapping ``ephemeral_cluster:`` key."""
 
-    ephemeral_cluster: EphemeralClusterConfig = Field(
-        default_factory=EphemeralClusterConfig
-    )
+    ephemeral_cluster: EphemeralClusterConfig = Field(default_factory=EphemeralClusterConfig)
+    # Per-request authority is excluded from templates for future creates.
+    results_prefix_admission: dict | None = Field(default=None, exclude=True)
+    create_request_region_az: str | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------
 # Required config keys — must exist in the config section.  If missing,
-# ``ensure_required_keys`` adds them as ``[PROMPTUSER, "", ""]``.
+# ``ensure_required_keys`` adds them as promptable triplets with the defaults
+# declared here.
 # ---------------------------------------------------------------------------
 
 REQUIRED_CONFIG_KEYS: list[str] = [
     "allowed_budget_users",
-    "auto_delete_fsx",
     "budget_amount",
     "budget_email",
     "cluster_name",
     "cluster_template_yaml",
+    "cost_center_allowed_users",
+    "cost_center_monthly_cap_usd",
+    "cost_center_name",
     "delete_local_root",
+    "dragen_license_policy_arn",
+    "dragen_license_secret_arn",
+    "dyec_deploy_key_policy_arn",
+    "dyec_deploy_key_secret_arn",
+    "dayoa_deploy_key_policy_arn",
+    "dayoa_deploy_key_secret_arn",
     "enable_detailed_monitoring",
     "enforce_budget",
+    "fsx_deployment_type",
+    "fsx_encryption_mode",
     "fsx_fs_size",
+    "fsx_lifecycle",
+    "fsx_lustre_version",
+    "fsx_metadata_mode",
+    "fsx_owner",
+    "fsx_throughput_mbps_per_tib",
     "global_allowed_budget_users",
     "global_budget_amount",
     "headnode_instance_type",
@@ -117,26 +134,27 @@ REQUIRED_CONFIG_KEYS: list[str] = [
     "iam_policy_arn",
     "max_count_128I",
     "max_count_192I",
+    "max_count_384I",
     "max_count_8I",
+    "max_count_96I_NVME",
     "private_subnet_id",
+    "pcluster_backport_manifest",
     "public_subnet_id",
+    "sequencing_data_s3_uri",
+    "analysis_results_sync_mode",
     "reference_s3_uri",
     "control_data_s3_uri",
     "stage_s3_uri",
     "export_destination_s3_uri",
-    "slurm_accounting_enabled",
-    "slurm_accounting_create_db",
-    "slurm_accounting_stack_name",
-    "slurm_accounting_database_name",
-    "slurm_accounting_db_username",
-    "slurm_accounting_instance_type",
     "spot_instance_allocation_strategy",
+    "sweep_protection_tag",
 ]
 
 
 # ---------------------------------------------------------------------------
 # Normalization helper (matches Bash ``normalize_config_component``)
 # ---------------------------------------------------------------------------
+
 
 def _normalize(value: str) -> str:
     """Normalize a single config component string.

@@ -3,7 +3,7 @@
 CP-003 acceptance criteria:
 1. Given --profile + --region-az, returns account_id and caller_arn
 2. Stable for both IAM user and assumed-role ARNs
-3. Region resolution precedence: CLI flag → env var → hardcoded default
+3. Region resolution precedence: CLI flag → env var → actionable error
 4. AWS_PROFILE env respected when no --profile flag given
 """
 
@@ -72,10 +72,11 @@ class TestResolveRegion:
         monkeypatch.setenv("AWS_REGION", "ap-southeast-1")
         assert resolve_region() == "ap-southeast-1"
 
-    def test_fallback_default(self, monkeypatch):
+    def test_missing_region_raises(self, monkeypatch):
         monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
         monkeypatch.delenv("AWS_REGION", raising=False)
-        assert resolve_region() == "us-east-1"
+        with pytest.raises(RuntimeError, match="AWS region is not set"):
+            resolve_region()
 
     def test_region_az_takes_precedence(self, monkeypatch):
         monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-central-1")
@@ -153,20 +154,41 @@ class TestAWSContextBuild:
         )
 
     @patch("daylily_ec.aws.context.boto3.Session")
+    def test_build_region_success(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_sts = MagicMock()
+        mock_session.client.return_value = mock_sts
+        mock_sts.get_caller_identity.return_value = {
+            "Account": "123456789012",
+            "Arn": "arn:aws:iam::123456789012:user/alice",
+            "UserId": "AIDAEXAMPLE",
+        }
+
+        ctx = AWSContext.build_region(region="us-west-2", profile="test-profile")
+
+        assert ctx.profile == "test-profile"
+        assert ctx.region == "us-west-2"
+        assert ctx.region_az == "us-west-2"
+        assert ctx.account_id == "123456789012"
+        mock_session_cls.assert_called_once_with(
+            profile_name="test-profile", region_name="us-west-2"
+        )
+
+    @patch("daylily_ec.aws.context.boto3.Session")
     def test_build_assumed_role(self, mock_session_cls):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
         mock_sts = MagicMock()
         mock_session.client.return_value = mock_sts
         mock_sts.get_caller_identity.return_value = {
-            "Account": "987654321098",
-            "Arn": "arn:aws:sts::987654321098:assumed-role/AdminRole/sess",
+            "Account": "333333333333",
+            "Arn": "arn:aws:sts::333333333333:assumed-role/AdminRole/sess",
             "UserId": "AROAEXAMPLE:sess",
         }
 
         ctx = AWSContext.build(region_az="eu-west-1c", profile="role-profile")
 
-        assert ctx.account_id == "987654321098"
+        assert ctx.account_id == "333333333333"
         assert ctx.iam_username == "sess"
         assert ctx.region == "eu-west-1"
-

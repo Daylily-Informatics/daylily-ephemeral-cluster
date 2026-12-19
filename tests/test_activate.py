@@ -4,7 +4,6 @@ import os
 import subprocess
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTIVATE = REPO_ROOT / "activate"
 ENVIRONMENT_YAML = REPO_ROOT / "environment.yaml"
@@ -25,11 +24,11 @@ if [[ "${1:-}" == "-m" && "${2:-}" == "pip" && "${3:-}" == "install" && "${4:-}"
   repo_spec="${5:-}"
   env_bin="$(dirname "$0")"
   printf '%s\\n' "${repo_spec}" > "${FAKE_CONDA_ROOT:?}/last_editable_repo"
-  cat > "${env_bin}/daylily-ec" <<'EOF'
+  cat > "${env_bin}/dyec" <<'EOF'
 #!/usr/bin/env bash
 printf 'env-cli:%s\\n' "$*"
 EOF
-  chmod +x "${env_bin}/daylily-ec"
+  chmod +x "${env_bin}/dyec"
   exit 0
 fi
 
@@ -69,6 +68,12 @@ if [[ "$cmd" == "env" && "$subcmd" == "list" ]]; then
   if [[ -d "${root}/envs/DAY-EC" ]]; then
     echo "DAY-EC ${root}/envs/DAY-EC"
   fi
+  exit 0
+fi
+
+if [[ "$cmd" == "config" && "$subcmd" == "--set" ]]; then
+  [[ "${3:-}" == "plugins.auto_accept_tos" || "${3:-}" == "always_yes" ]]
+  [[ "${4:-}" == "true" ]]
   exit 0
 fi
 
@@ -128,19 +133,31 @@ def _prepare_fake_runtime(
         _write_executable(env_bin / "python", _fake_env_python_script())
         if existing_env_cli:
             _write_executable(
-                env_bin / "daylily-ec",
+                env_bin / "dyec",
                 """#!/usr/bin/env bash
 printf 'existing-env:%s\\n' "$*"
+""",
+            )
+            _write_executable(
+                env_bin / "pcluster",
+                """#!/usr/bin/env bash
+printf 'existing-pcluster:%s\\n' "$*"
 """,
             )
 
     _write_executable(fake_bin / "conda", _fake_conda_script())
     _write_executable(
-        fake_bin / "daylily-ec",
+        fake_bin / "dyec",
         """#!/usr/bin/env bash
 echo "Traceback (most recent call last):" >&2
 echo "ModuleNotFoundError: No module named 'cli_core_yo'" >&2
 exit 17
+""",
+    )
+    _write_executable(
+        fake_bin / "pcluster",
+        """#!/usr/bin/env bash
+echo '{"version":"global"}'
 """,
     )
 
@@ -176,28 +193,32 @@ def test_activate_creates_dayec_activates_and_installs_editable(tmp_path: Path) 
         env,
         'printf "env=%s\\n" "$CONDA_DEFAULT_ENV" && '
         'printf "prefix=%s\\n" "$CONDA_PREFIX" && '
-        'printf "cli=%s\\n" "$(type -P daylily-ec)" && '
-        'printf "kind=%s\\n" "$(type -t daylily-ec)" && '
-        "daylily-ec --help",
+        'printf "resources=%s\\n" "$DAYLILY_EC_RESOURCES_DIR" && '
+        'printf "cli=%s\\n" "$(type -P dyec)" && '
+        'printf "kind=%s\\n" "$(type -t dyec)" && '
+        "dyec --help",
     )
 
     expected_prefix = fake_root / "envs" / "DAY-EC"
-    expected_cli = expected_prefix / "bin" / "daylily-ec"
+    expected_cli = expected_prefix / "bin" / "dyec"
     log = log_path.read_text(encoding="utf-8")
     combined = result.stdout + result.stderr
 
     assert result.returncode == 0
     assert "env=DAY-EC" in result.stdout
     assert f"prefix={expected_prefix}" in result.stdout
+    assert f"resources={REPO_ROOT / 'daylily_ec' / 'resources' / 'payload'}" in result.stdout
     assert f"cli={expected_cli}" in result.stdout
     assert "kind=file" in result.stdout
     assert "env-cli:--help" in result.stdout
     assert f"env create -n DAY-EC -f {ENVIRONMENT_YAML}" in log
+    assert "config --set plugins.auto_accept_tos true" not in log
+    assert "config --set always_yes true" not in log
     assert f"python -m pip install --editable {REPO_ROOT}" in log
     assert (fake_root / "last_editable_repo").read_text(encoding="utf-8").strip() == str(REPO_ROOT)
     assert "env update" not in log
     assert "run -n DAY-EC" not in log
-    assert "daylily-ec version" not in log
+    assert "dyec version" not in log
     assert "aws --version" not in log
     assert "pcluster version" not in log
     assert "session-manager-plugin" not in log
@@ -217,7 +238,9 @@ def test_activate_reuses_existing_dayec_without_create_update_pip_or_smoke_tests
 
     result = _source_activate_and_run(
         env,
-        'printf "prefix=%s\\n" "$CONDA_PREFIX" && daylily-ec --help',
+        'printf "prefix=%s\\n" "$CONDA_PREFIX" && '
+        'printf "pythonpath=%s\\n" "$PYTHONPATH" && '
+        "dyec --help",
     )
 
     expected_prefix = fake_root / "envs" / "DAY-EC"
@@ -225,12 +248,14 @@ def test_activate_reuses_existing_dayec_without_create_update_pip_or_smoke_tests
 
     assert result.returncode == 0
     assert f"prefix={expected_prefix}" in result.stdout
+    assert f"pythonpath={REPO_ROOT}" in result.stdout
     assert "existing-env:--help" in result.stdout
     assert "env create -n DAY-EC" not in log
+    assert "config --set plugins.auto_accept_tos true" not in log
     assert "env update" not in log
     assert "pip install" not in log
     assert "run -n DAY-EC" not in log
-    assert "daylily-ec version" not in log
+    assert "dyec version" not in log
     assert "aws --version" not in log
     assert "pcluster version" not in log
     assert "session-manager-plugin" not in log
@@ -246,14 +271,34 @@ def test_activate_uses_dayec_cli_before_broken_global_path(tmp_path: Path) -> No
 
     result = _source_activate_and_run(
         env,
-        'printf "cli=%s\\n" "$(type -P daylily-ec)" && daylily-ec --help',
+        'printf "cli=%s\\n" "$(type -P dyec)" && dyec --help',
     )
 
-    expected_cli = fake_root / "envs" / "DAY-EC" / "bin" / "daylily-ec"
+    expected_cli = fake_root / "envs" / "DAY-EC" / "bin" / "dyec"
     combined = result.stdout + result.stderr
 
     assert result.returncode == 0
     assert f"cli={expected_cli}" in result.stdout
     assert "existing-env:--help" in result.stdout
     assert "ModuleNotFoundError" not in combined
-    assert "fake-bin/daylily-ec" not in result.stdout
+    assert "fake-bin/dyec" not in result.stdout
+
+
+def test_activate_uses_dayec_pcluster_before_global_path(tmp_path: Path) -> None:
+    env, _, fake_root = _prepare_fake_runtime(
+        tmp_path,
+        existing_env=True,
+        existing_env_cli=True,
+    )
+
+    result = _source_activate_and_run(
+        env,
+        'printf "pcluster=%s\\n" "$(type -P pcluster)" && pcluster version',
+    )
+
+    expected_pcluster = fake_root / "envs" / "DAY-EC" / "bin" / "pcluster"
+
+    assert result.returncode == 0
+    assert f"pcluster={expected_pcluster}" in result.stdout
+    assert "existing-pcluster:version" in result.stdout
+    assert '{"version":"global"}' not in result.stdout

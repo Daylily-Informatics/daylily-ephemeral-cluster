@@ -5,452 +5,623 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import json
 import os
+import posixpath
+import re
 import shlex
 import sys
+import tarfile
+import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional
 
 from daylily_ec.aws.ssm import (
+    resolve_remote_user,
     resolve_headnode_instance_id,
     run_shell,
     wait_for_ssm_online,
 )
-from daylily_ec.analysis_identity import analysis_source_path, validate_analysis_segment
+from daylily_ec.analysis_identity import analysis_results_location, validate_analysis_segment
 from daylily_ec.headnode_readiness import validate_headnode_readiness
-from daylily_ec.scripts.common import CommandError, need_cmd, resolve_cluster, resolve_region
+from daylily_ec.scripts.common import (
+    CommandError,
+    aws_env,
+    need_cmd,
+    resolve_cluster,
+    resolve_region,
+    run_command,
+)
+from daylily_ec.workflow.dyr_preflight import (
+    DYR_EXECUTABLES,
+    DyrPreflightOptionsError,
+    join_shell_command,
+    normalize_dyr_preflight_options,
+    split_shell_command,
+)
+from daylily_ec import versioning
+from daylily_ec.workflow_postrun import embedded_command, native_identity
+
+from daylily_ec.version_policy import strict_version_checks
+from daylily_ec.workflow_continuation import ContinuationError, literal_command_argv, validate_flags
+
+
+# Parallel catalog launches can queue readiness and staging commands on the same
+# headnode. Use one transport deadline for both; SSM observation includes queue
+# time. This bounds transport operations, not the tmux workflow or Slurm jobs.
+WORKFLOW_LAUNCH_TRANSPORT_TIMEOUT_SECONDS = 600
+
+
+def attempt_transcript_capture_shell() -> str:
+    """Capture directly to a file; never wait for inherited workflow writers."""
+    return r'''set +e
+# Keep the foreground command's real interrupt return through normal handling.
+# This observer does not terminate or signal a child that ignores Ctrl-C.
+trap ':' INT
+transcript_sealed=false
+transcript_status=0
+if [[ "$DRY_PROOF_MODE" == "true" || "$DRY_RUN_MODE" == "false" ]]; then
+  transcript_partial="$("$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation begin-transcript \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" --attempt-id "$STATUS_ATTEMPT_ID")"
+  transcript_status=$?
+  if [[ "$transcript_status" -ne 0 ]]; then
+    echo "[ERROR] Cannot declare exact dy-r transcript before dispatch."
+    exit 28
+  fi
+  tail -n +1 -f --pid="$DAYLILY_CONTROLLER_PID" -- "$transcript_partial" &
+  transcript_mirror_pid=$!
+  run_dy_command "$DY_COMMAND" > "$transcript_partial" 2>&1
+  day_run_status=$?
+  cleanup_controller_helpers "$day_run_status"
+  transcript_capture_status=0
+  if [[ "$controller_helper_cleanup_failed" != "0" || "$transcript_mirror_status" != "143" ]]; then
+    transcript_capture_status=1
+  fi
+  "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation seal-transcript \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" --attempt-id "$STATUS_ATTEMPT_ID" \
+    --exit-code "$day_run_status" --capture-exit-code "$transcript_capture_status"
+  transcript_status=$?
+  [[ "$transcript_status" -ne 0 ]] || transcript_sealed=true
+else
+  run_dy_command "$DY_COMMAND"
+  day_run_status=$?
+fi
+workflow_status=$day_run_status
+if [[ "$transcript_status" -ne 0 ]]; then
+  echo "[ERROR] Complete dy-r transcript unavailable; native return codes remain preserved."
+  [[ "$workflow_status" -ne 0 ]] || workflow_status=28
+fi'''
+
+
+def source_check_command() -> str:
+    """Ship the selected checker's diagnostics; do not require a headnode upgrade."""
+    command = embedded_command({**native_identity(), "controller_source_sha256":
+                                hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
+    return '"${DYEC_CONTROLLER_PYTHON:-python3}" ' + command.removeprefix("python3 ")
+
+
+def post_workflow_integrity_shell() -> str:
+    """Trust the native workflow outcome; do not repeat pre-dispatch source checks."""
+    return r'''# Native workflow completion is authoritative. Source identity was checked
+# before dispatch; do not add an automatic post-success checkout recheck.
+post_integrity_status=0'''
+
+
+def controller_helper_cleanup_shell() -> str:
+    """Reap only the two explicitly tracked Bash jobs before releasing root ownership."""
+    return r'''
+transcript_mirror_pid=""
+transcript_mirror_status=0
+controller_dag_monitor_pid=""
+controller_dag_monitor_status=0
+controller_dag_stop=""
+controller_helper_cleanup_done=0
+controller_helper_cleanup_failed=0
+controller_helper_mirror_pid=""
+controller_helper_monitor_pid=""
+controller_helper_mirror_state=not_started
+controller_helper_monitor_state=not_started
+
+controller_helper_active() {
+  local tracked_pid="$1"
+  local running_jobs
+  running_jobs=$'\n'"$(jobs -pr
+jobs -ps)"$'\n'
+  [[ "$running_jobs" == *$'\n'"$tracked_pid"$'\n'* ]]
+}
+
+cleanup_controller_helpers() {
+  local original_status="$1"
+  if [[ "$controller_helper_cleanup_done" == "1" ]]; then
+    return "$controller_helper_cleanup_failed"
+  fi
+  controller_helper_mirror_pid="$transcript_mirror_pid"
+  controller_helper_monitor_pid="$controller_dag_monitor_pid"
+  local mirror_pid="$controller_helper_mirror_pid"
+  local monitor_pid="$controller_helper_monitor_pid"
+  local deadline=$((SECONDS + 5))
+  local mirror_state=not_started monitor_state=not_started helper_status=0
+  if [[ -n "$controller_dag_stop" ]]; then
+    touch -- "$controller_dag_stop" || controller_helper_cleanup_failed=1
+  fi
+  # Only this shell's running-child job table authorizes a helper signal.
+  if [[ -n "$mirror_pid" ]]; then
+    if controller_helper_active "$mirror_pid"; then
+      kill -TERM "$mirror_pid" || controller_helper_cleanup_failed=1
+    fi
+    while controller_helper_active "$mirror_pid" && (( SECONDS < deadline )); do sleep 0.1; done
+    if controller_helper_active "$mirror_pid"; then
+      mirror_state=residual
+      controller_helper_cleanup_failed=1
+    else
+      wait "$mirror_pid"; helper_status=$?
+      transcript_mirror_status="$helper_status"
+      if [[ "$helper_status" == "127" ]]; then
+        mirror_state=unknown_child
+        controller_helper_cleanup_failed=1
+      else
+        mirror_state=reaped
+        transcript_mirror_pid=""
+      fi
+    fi
+  fi
+  if [[ -n "$monitor_pid" ]]; then
+    # Marker lets the monitor finish/reap its foreground poll sleep or copy.
+    while controller_helper_active "$monitor_pid" && (( SECONDS < deadline )); do sleep 0.1; done
+    if controller_helper_active "$monitor_pid"; then
+      monitor_state=residual
+      controller_helper_cleanup_failed=1
+    else
+      wait "$monitor_pid"; controller_dag_monitor_status=$?
+      if [[ "$controller_dag_monitor_status" == "127" ]]; then
+        monitor_state=unknown_child
+        controller_helper_cleanup_failed=1
+      elif [[ "$controller_dag_monitor_status" != "0" && "$controller_dag_monitor_status" != "2" ]]; then
+        # Reaping a terminated monitor does not prove its foreground child exited.
+        monitor_state=abnormal_exit
+        controller_helper_cleanup_failed=1
+        controller_dag_monitor_pid=""
+      else
+        monitor_state=reaped
+        controller_dag_monitor_pid=""
+      fi
+    fi
+  fi
+  controller_helper_mirror_state="$mirror_state"
+  controller_helper_monitor_state="$monitor_state"
+  controller_helper_cleanup_done=1
+  return "$controller_helper_cleanup_failed"
+}
+
+publish_controller_helper_cleanup() {
+  local original_status="$1"
+  python3 - "$DAYLILY_RUN_DIR/controller-helper-cleanup.json" "$original_status" \
+    "$controller_helper_cleanup_failed" "$controller_helper_mirror_pid" "$controller_helper_mirror_state" \
+    "$controller_helper_monitor_pid" "$controller_helper_monitor_state" "$controller_dag_monitor_status" <<'PYCLEANUP'
+import json, os, pathlib, sys
+path, status, failed, mirror, mirror_state, monitor, monitor_state, monitor_status = sys.argv[1:]
+payload = dict(schema_version='dyec.controller_helper_cleanup.v1',
+    controller_pid=int(os.environ['DAYLILY_CONTROLLER_PID']), original_exit_code=int(status),
+    status_attempt_id=os.environ['DAYLILY_STATUS_ATTEMPT_ID'],
+    controller_session=os.environ['DAYLILY_TMUX_SESSION'], run_dir=os.environ['DAYLILY_RUN_DIR'],
+    analysis_root=str(pathlib.Path(os.environ['DAYLILY_REPO_PATH']).parent),
+    status='failed' if failed == '1' else 'complete', tracked_helpers_quiescent=failed == '0',
+    workflow_quiescence_verified=False, analysis_lock_release_allowed=failed == '0',
+    helpers=[dict(name='transcript_mirror', pid=int(mirror) if mirror else None, state=mirror_state),
+             dict(name='dag_monitor', pid=int(monitor) if monitor else None, state=monitor_state,
+                  exit_code=int(monitor_status) if monitor_state in ('reaped', 'unknown_child', 'abnormal_exit') else None)])
+raw = json.dumps(payload, sort_keys=True) + '\n'
+destination = pathlib.Path(path)
+temporary = destination.with_name(destination.name + '.tmp')
+temporary.write_text(raw, encoding='utf-8')
+os.replace(temporary, destination)
+print('__DYEC_CONTROLLER_HELPER_CLEANUP__=' + raw.rstrip())
+PYCLEANUP
+  if [[ "$?" != "0" ]]; then
+    controller_helper_cleanup_failed=1
+    echo '[ERROR] Cannot persist controller helper cleanup receipt; retaining analysis lock.'
+  fi
+  return "$controller_helper_cleanup_failed"
+}
+
+controller_exit_cleanup() {
+  local original_status="$1"
+  trap - EXIT
+  set +e
+  cleanup_controller_helpers "$original_status"
+  publish_controller_helper_cleanup "$original_status"
+  finalize_status_attempt_on_exit "$original_status"
+  if [[ "$controller_helper_cleanup_failed" == "0" ]]; then
+    release_analysis_lock_on_exit "$original_status"
+  else
+    echo '[ERROR] Controller helper cleanup incomplete; analysis lock retained, no quiescence claim.'
+  fi
+  exit "$original_status"
+}
+'''
 
 
 STAGE_CONFIG_DISCOVERY_TIMEOUT_SECONDS = 180
+CONTROLLER_TARGET_SCHEMA_VERSION = "dyec.controller_target.v2"
+RERUN_TRIGGER_CHOICES = ("code", "input", "mtime", "params", "software-env")
 
 
 def shlex_quote_compressed_python(source: str) -> str:
     payload = base64.b64encode(gzip.compress(source.encode("utf-8"), mtime=0)).decode("ascii")
     command = (
-        "import base64,gzip; "
-        f"exec(gzip.decompress(base64.b64decode({payload!r})).decode('utf-8'))"
+        f"import base64,gzip; exec(gzip.decompress(base64.b64decode({payload!r})).decode('utf-8'))"
     )
     return shlex.quote(command)
 
 
-BCL_RUN_CONTEXT_PROJECTION_SCRIPT = r'''
-import csv
-import re
-import shutil
-from pathlib import Path
+@dataclass(frozen=True)
+class ControllerTargetReceipt:
+    schema_version: str
+    controller_id: str
+    pid: int
+    cwd: str
+    log_path: str
+    dag_path: str
+    analysis_root: str
+    status_attempt_id: str
 
-runs_path = Path("config/runs.tsv")
-if not runs_path.is_file():
-    raise SystemExit(0)
-
-
-def sanitize(value):
-    text = str(value or "").strip()
-    text = re.sub(r"[\\/]+", "_", text)
-    text = re.sub(r"\s+", "_", text)
-    text = re.sub(r"[^A-Za-z0-9._-]+", "_", text)
-    text = re.sub(r"_+", "_", text)
-    return text.strip("._-") or "run"
-
-
-def relative_to_or_none(path, root):
-    try:
-        return path.relative_to(root)
-    except ValueError:
-        return None
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "controller_id": self.controller_id,
+            "pid": self.pid,
+            "cwd": self.cwd,
+            "log_path": self.log_path,
+            "dag_path": self.dag_path,
+            "analysis_root": self.analysis_root,
+            "status_attempt_id": self.status_attempt_id,
+        }
 
 
-with runs_path.open(newline="", encoding="utf-8-sig") as handle:
-    reader = csv.DictReader(handle, delimiter="\t")
-    fieldnames = reader.fieldnames or []
-    rows = list(reader)
-
-if "RUN_DIR" not in fieldnames:
-    raise SystemExit(0)
-
-repo_root = Path.cwd().resolve()
-links_dir = Path("config/run_dir_links")
-links_dir.mkdir(parents=True, exist_ok=True)
-changed = False
-
-for row in rows:
-    run_dir_text = str(row.get("RUN_DIR", "") or "").strip()
-    if not run_dir_text:
-        continue
-    run_dir = Path(run_dir_text)
-    if not run_dir.is_absolute():
-        raise SystemExit(f"[ERROR] RUN_DIR must be an absolute mounted path: {run_dir_text}")
-    run_dir_resolved = run_dir.resolve()
-    if relative_to_or_none(run_dir_resolved, repo_root) is not None:
-        continue
-    if not run_dir_resolved.is_dir():
-        raise SystemExit(f"[ERROR] RUN_DIR does not exist for projection: {run_dir_text}")
-
-    link_name = sanitize(row.get("RUNID") or run_dir_resolved.name)
-    link_path = links_dir / link_name
-    link_abs = (repo_root / link_path).absolute()
-    if link_path.exists() or link_path.is_symlink():
-        if not link_path.is_symlink():
-            raise SystemExit(f"[ERROR] Refusing to replace non-symlink run projection: {link_path}")
-        if link_path.resolve() != run_dir_resolved:
-            raise SystemExit(
-                f"[ERROR] Existing run projection points at {link_path.resolve()}, expected {run_dir_resolved}"
-            )
-    else:
-        link_path.symlink_to(run_dir_resolved, target_is_directory=True)
-
-    row["RUN_DIR"] = str(link_abs)
-    for key, value in list(row.items()):
-        if key == "RUN_DIR":
-            continue
-        text = str(value or "").strip()
-        if not text.startswith("/"):
-            continue
-        value_path = Path(text).resolve()
-        rel = relative_to_or_none(value_path, run_dir_resolved)
-        if rel is not None:
-            row[key] = str(link_abs / rel)
-    changed = True
-
-if changed:
-    tmp_path = runs_path.with_suffix(".tsv.tmp")
-    with tmp_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-    tmp_path.replace(runs_path)
-    print(f"[INFO] Projected mounted RUN_DIR values through {links_dir}")
-else:
-    print("[INFO] No external mounted RUN_DIR values required projection.")
-'''
-
-
-BCLCONVERT_PROFILE_PATCH_SCRIPT = r'''
-import csv
-import os
-import re
-from pathlib import Path
-
-runs_path = Path("config/runs.tsv")
-if not runs_path.is_file():
-    raise SystemExit("[ERROR] BCL Convert profile patch requires config/runs.tsv")
-
-with runs_path.open(newline="", encoding="utf-8-sig") as handle:
-    runs = list(csv.DictReader(handle, delimiter="\t"))
-
-run_row = next((row for row in runs if str(row.get("PLATFORM", "")).upper() == "ILMN"), None)
-if run_row is None:
-    raise SystemExit("[ERROR] BCL Convert profile patch requires an ILMN run row in config/runs.tsv")
-
-run_id = str(run_row.get("RUNID", "")).strip() or "<unknown-run>"
-run_dir = Path(str(run_row.get("RUN_DIR", "")).strip())
-if not run_dir.is_absolute() or not run_dir.is_dir():
-    raise SystemExit(f"[ERROR] BCL Convert RUN_DIR must be an existing absolute directory: {run_dir}")
-
-profile_dir = os.environ.get("DAY_PROFILE_DIR", "")
-if not profile_dir:
-    raise SystemExit("[ERROR] DAY_PROFILE_DIR is not set; cannot patch BCL Convert profile config")
-
-rule_config = Path(profile_dir) / "rule_config.yaml"
-if not rule_config.is_file():
-    raise SystemExit(f"[ERROR] Missing DayOA profile rule config: {rule_config}")
-
-lines = rule_config.read_text(encoding="utf-8").splitlines(keepends=True)
-bcl_start = None
-bcl_indent = None
-for index, line in enumerate(lines):
-    match = re.match(r"^(\s*)bclconvert:\s*(?:#.*)?$", line)
-    if match:
-        bcl_start = index
-        bcl_indent = len(match.group(1))
-        break
-if bcl_start is None or bcl_indent is None:
-    raise SystemExit(f"[ERROR] Missing bclconvert block in {rule_config}")
-
-bcl_end = len(lines)
-for index in range(bcl_start + 1, len(lines)):
-    stripped = lines[index].strip()
-    if not stripped or lines[index].lstrip().startswith("#"):
-        continue
-    indent = len(lines[index]) - len(lines[index].lstrip())
-    if indent <= bcl_indent:
-        bcl_end = index
-        break
-
-
-def replace_required_scalar(key, value):
-    target_index = None
-    for index in range(bcl_start + 1, bcl_end):
-        if re.match(rf"^\s+{re.escape(key)}\s*:", lines[index]):
-            target_index = index
-            break
-    if target_index is None:
-        raise SystemExit(f"[ERROR] Missing bclconvert.{key} in {rule_config}")
-    indent = re.match(r"^(\s*)", lines[target_index]).group(1)
-    lines[target_index] = f'{indent}{key}: "{value}"\n'
-
-
-def upsert_scalar(key, value):
-    global bcl_end
-    target_index = None
-    for index in range(bcl_start + 1, bcl_end):
-        if re.match(rf"^\s+{re.escape(key)}\s*:", lines[index]):
-            target_index = index
-            break
-    if target_index is None:
-        child_indent = " " * (bcl_indent + 4)
-        lines.insert(bcl_end, f'{child_indent}{key}: "{value}"\n')
-        bcl_end += 1
-        return
-    indent = re.match(r"^(\s*)", lines[target_index]).group(1)
-    lines[target_index] = f'{indent}{key}: "{value}"\n'
-
-
-replace_required_scalar("tmpdir", "/dev/shm")
-replace_required_scalar("force", "true")
-upsert_scalar("merge_lane_fastqs", "false")
-upsert_scalar("merge_tile_fastqs", "false")
-replace_required_scalar("threads", "192")
-replace_required_scalar("partition", "i192mem,i192bigmem")
-replace_required_scalar("parallel_tiles", "24")
-replace_required_scalar("conversion_threads", "4")
-replace_required_scalar("compression_threads", "64")
-replace_required_scalar("decompression_threads", "32")
-replace_required_scalar("fastq_gzip_compression_level", "1")
-upsert_scalar("shared_thread_odirect_output", "false")
-upsert_scalar("output_legacy_stats", "true")
-upsert_scalar("num_unknown_barcodes_reported", "1000")
-# Untested pending feature: optional sample-sheet injections stay unset unless explicitly
-# configured, except the validation contract requires zero barcode mismatches.
-upsert_scalar("adapter_read1", "")
-upsert_scalar("adapter_read2", "")
-upsert_scalar("adapter_behavior", "")
-upsert_scalar("adapter_stringency", "")
-upsert_scalar("minimum_adapter_overlap", "")
-upsert_scalar("barcode_mismatches_index1", "0")
-upsert_scalar("barcode_mismatches_index2", "0")
-upsert_scalar("create_fastq_for_index_reads", "")
-upsert_scalar("minimum_trimmed_read_length", "")
-upsert_scalar("mask_short_reads", "")
-upsert_scalar("override_cycles", "")
-upsert_scalar("software_version", "")
-upsert_scalar("trim_umi", "")
-upsert_scalar("no_lane_splitting", "")
-upsert_scalar("sample_sheet_settings", "{}")
-upsert_scalar("sample_sheet_settings_by_lane", "{}")
-rule_config.write_text("".join(lines), encoding="utf-8")
-print(f"[INFO] Patched {rule_config} bclconvert direct mounted-input mode for {run_id}: {run_dir}")
-'''
-
-
-BCLCONVERT_LANE_SPLIT_PATCH_SCRIPT = '\nfrom pathlib import Path\n\nrule_path = Path("workflow/rules/bclconvert.smk")\nif not rule_path.is_file():\n    raise SystemExit(f"[ERROR] BCL Convert lane-split patch target missing: {rule_path}")\n\nscripts_dir = Path("workflow/scripts")\nscripts_dir.mkdir(parents=True, exist_ok=True)\n\nprepare_lane_samplesheet = scripts_dir / "dyec_prepare_bclconvert_lane_samplesheet.py"\nprepare_lane_samplesheet.write_text(r"""#!/usr/bin/env python3\nfrom __future__ import annotations\n\nimport argparse\nimport csv\nimport io\nimport json\nimport re\nfrom pathlib import Path\nfrom typing import Any\n\nSECTION_RE = re.compile(r"^\\[(?P<name>[^\\]]+)\\]")\nALLOWED_SETTINGS = {\n    "AdapterRead1",\n    "AdapterRead2",\n    "AdapterBehavior",\n    "AdapterStringency",\n    "MinimumAdapterOverlap",\n    "BarcodeMismatchesIndex1",\n    "BarcodeMismatchesIndex2",\n    "CreateFastqForIndexReads",\n    "MinimumTrimmedReadLength",\n    "MaskShortReads",\n    "OverrideCycles",\n    "SoftwareVersion",\n    "TrimUMI",\n    "NoLaneSplitting",\n}\n\n\ndef parse_args():\n    parser = argparse.ArgumentParser(description="Prepare a lane-specific BCL Convert sample sheet.")\n    parser.add_argument("--sample-sheet", required=True)\n    parser.add_argument("--out", required=True)\n    parser.add_argument("--lane", required=True)\n    parser.add_argument("--settings-json", default="{}")\n    parser.add_argument("--settings-by-lane-json", default="{}")\n    return parser.parse_args()\n\n\ndef normalize_lane(value: str) -> str:\n    text = str(value or "").strip()\n    if text.upper().startswith("L"):\n        text = text[1:]\n    return str(int(text))\n\n\ndef load_mapping(text: str, *, label: str) -> dict[str, Any]:\n    payload = str(text or "").strip()\n    if not payload:\n        return {}\n    try:\n        value = json.loads(payload)\n    except json.JSONDecodeError as exc:\n        raise SystemExit(f"ERROR: {label} must be a JSON object") from exc\n    if not isinstance(value, dict):\n        raise SystemExit(f"ERROR: {label} must be a JSON object")\n    return value\n\n\ndef canonical_updates(settings: dict[str, Any], *, label: str) -> dict[str, str]:\n    updates: dict[str, str] = {}\n    for key, value in settings.items():\n        canonical = str(key or "").strip()\n        if canonical not in ALLOWED_SETTINGS:\n            allowed = ", ".join(sorted(ALLOWED_SETTINGS))\n            raise SystemExit(f"ERROR: unsupported {label} setting {canonical!r}; allowed: {allowed}")\n        if value is None:\n            continue\n        text = str(value).strip()\n        if text == "":\n            continue\n        updates[canonical] = text\n    return updates\n\n\ndef lane_updates(settings_by_lane: dict[str, Any], lane: str) -> dict[str, str]:\n    lane_number = normalize_lane(lane)\n    candidates = [lane_number, f"L{int(lane_number):03d}", f"l{int(lane_number):03d}"]\n    for key in candidates:\n        value = settings_by_lane.get(key)\n        if value is None:\n            continue\n        if not isinstance(value, dict):\n            raise SystemExit("ERROR: sample_sheet_settings_by_lane values must be JSON objects")\n        return canonical_updates(value, label=f"sample_sheet_settings_by_lane[{key}]")\n    return {}\n\n\ndef validate_updates(updates: dict[str, str]) -> None:\n    for key in ("BarcodeMismatchesIndex1", "BarcodeMismatchesIndex2"):\n        if key not in updates:\n            continue\n        if updates[key] not in {"0", "1", "2"}:\n            raise SystemExit(f"ERROR: {key} must be 0, 1, or 2: {updates[key]}")\n\n\ndef csv_line(row: list[str]) -> str:\n    buffer = io.StringIO()\n    writer = csv.writer(buffer, lineterminator="")\n    writer.writerow(row)\n    return buffer.getvalue()\n\n\ndef upsert_settings(lines: list[str], updates: dict[str, str]) -> list[str]:\n    section_start = None\n    section_end = len(lines)\n    for index, raw_line in enumerate(lines):\n        stripped = raw_line.strip()\n        match = SECTION_RE.match(stripped)\n        if not match:\n            continue\n        if match.group("name").strip() == "BCLConvert_Settings":\n            section_start = index\n            continue\n        if section_start is not None and index > section_start:\n            section_end = index\n            break\n    if section_start is None:\n        raise SystemExit("ERROR: normalized sample sheet lacks [BCLConvert_Settings]")\n\n    remaining = dict(updates)\n    for index in range(section_start + 1, section_end):\n        if not lines[index].strip():\n            continue\n        row = next(csv.reader([lines[index]]))\n        key = row[0].strip() if row else ""\n        if key in remaining:\n            lines[index] = csv_line([key, remaining.pop(key)])\n\n    insert_at = section_end\n    for key, value in remaining.items():\n        lines.insert(insert_at, csv_line([key, value]))\n        insert_at += 1\n    return lines\n\n\ndef main() -> int:\n    args = parse_args()\n    global_settings = canonical_updates(load_mapping(args.settings_json, label="sample_sheet_settings"), label="sample_sheet_settings")\n    by_lane = load_mapping(args.settings_by_lane_json, label="sample_sheet_settings_by_lane")\n    updates = {**global_settings, **lane_updates(by_lane, args.lane)}\n    validate_updates(updates)\n    source = Path(args.sample_sheet)\n    output = Path(args.out)\n    lines = source.read_text(encoding="utf-8-sig").splitlines()\n    # Untested pending feature: this only changes content when explicit settings are supplied.\n    if updates:\n        lines = upsert_settings(lines, updates)\n    output.parent.mkdir(parents=True, exist_ok=True)\n    output.write_text("\\n".join(lines) + "\\n", encoding="utf-8")\n    print(\n        "prepared_lane_samplesheet "\n        f"lane={normalize_lane(args.lane)} "\n        f"settings={\'<unchanged>\' if not updates else json.dumps(updates, sort_keys=True)} "\n        f"out={output}"\n    )\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n""", encoding="utf-8")\nprepare_lane_samplesheet.chmod(0o755)\n\nrun_lane_helper = scripts_dir / "dyec_run_bclconvert_lane.sh"\nrun_lane_helper.write_text(r"""#!/usr/bin/env bash\nset -euo pipefail\ncontainer_uri="$1"\nrun_dir="$2"\nlane_output_dir="$3"\nsample_sheet="$4"\nlane_number="$5"\nlane_sample_sheet="$6"\nstrict_mode="$7"\nfirst_tile_only="$8"\nsampleproject_subdirectories="$9"\nfastq_gzip_compression_level="${10}"\nparallel_tiles="${11}"\nconversion_threads="${12}"\ncompression_threads="${13}"\ndecompression_threads="${14}"\nshared_thread_odirect_output="${15}"\noutput_legacy_stats="${16}"\nnum_unknown_barcodes_reported="${17}"\nsample_sheet_settings_json="${18}"\nsample_sheet_settings_by_lane_json="${19}"\nforce_arg="${20}"\nthreads="${21}"\nlog_path="${22}"\nfastq_list="${23}"\ndemux_stats="${24}"\ndone_path="${25}"\n\nmkdir -p "$lane_output_dir" "$(dirname "$lane_sample_sheet")" "$(dirname "$log_path")"\n: > "$log_path"\nexport TMPDIR="${TMPDIR:-/dev/shm}"\nmkdir -p "$TMPDIR"\nif [[ ! -d "$run_dir" ]]; then\n  echo "BCL input directory does not exist: $run_dir" >> "$log_path"\n  exit 2\nfi\n\npython workflow/scripts/dyec_prepare_bclconvert_lane_samplesheet.py \\\n  --sample-sheet "$sample_sheet" \\\n  --out "$lane_sample_sheet" \\\n  --lane "$lane_number" \\\n  --settings-json "$sample_sheet_settings_json" \\\n  --settings-by-lane-json "$sample_sheet_settings_by_lane_json" \\\n  >> "$log_path" 2>&1\n\necho "run_bclconvert_lane L$(printf \'%03d\' "$lane_number") started: $(date -Is)" >> "$log_path"\necho "host: $(hostname)" >> "$log_path"\necho "threads: $threads" >> "$log_path"\necho "TMPDIR: $TMPDIR" >> "$log_path"\necho "bcl_input_directory: $run_dir" >> "$log_path"\necho "output_directory: $lane_output_dir" >> "$log_path"\necho "sample_sheet: $lane_sample_sheet" >> "$log_path"\necho "bcl_only_lane: $lane_number" >> "$log_path"\necho "sample_sheet_settings_json: $sample_sheet_settings_json" >> "$log_path"\necho "sample_sheet_settings_by_lane_json: $sample_sheet_settings_by_lane_json" >> "$log_path"\necho "output_legacy_stats: $output_legacy_stats" >> "$log_path"\necho "num_unknown_barcodes_reported: $num_unknown_barcodes_reported" >> "$log_path"\nnproc >> "$log_path" 2>&1 || true\ndf -h "$TMPDIR" "$run_dir" "$lane_output_dir" >> "$log_path" 2>&1 || true\ncommand -v singularity >> "$log_path" 2>&1\nsingularity_bind_args=(--bind /fsx:/fsx)\necho "singularity_bind_args: ${singularity_bind_args[*]}" >> "$log_path"\nsingularity exec "${singularity_bind_args[@]}" "$container_uri" bcl-convert --version >> "$log_path" 2>&1\n\nheavy_threads="$((parallel_tiles * conversion_threads + compression_threads + decompression_threads))"\nif [[ "$heavy_threads" -lt 1 ]]; then\n  echo "BCLConvert CPU-heavy thread total must be >= 1" >> "$log_path"\n  exit 2\nfi\nif [[ "$heavy_threads" -gt "$threads" ]]; then\n  echo "BCLConvert thread allocation exceeds requested threads: heavy_threads=$heavy_threads threads=$threads" >> "$log_path"\n  exit 2\nfi\n\necho "bcl_num_parallel_tiles: $parallel_tiles" >> "$log_path"\necho "bcl_num_conversion_threads: $conversion_threads" >> "$log_path"\necho "bcl_num_compression_threads: $compression_threads" >> "$log_path"\necho "bcl_num_decompression_threads: $decompression_threads" >> "$log_path"\necho "bcl_cpu_heavy_threads: $heavy_threads" >> "$log_path"\n\nbcl_flags=(\n  --bcl-input-directory "$run_dir"\n  --output-directory "$lane_output_dir"\n  --sample-sheet "$lane_sample_sheet"\n  --bcl-only-lane "$lane_number"\n  --strict-mode "$strict_mode"\n  --first-tile-only "$first_tile_only"\n  --bcl-sampleproject-subdirectories "$sampleproject_subdirectories"\n  --fastq-gzip-compression-level "$fastq_gzip_compression_level"\n  --bcl-num-parallel-tiles "$parallel_tiles"\n  --bcl-num-conversion-threads "$conversion_threads"\n  --bcl-num-compression-threads "$compression_threads"\n  --bcl-num-decompression-threads "$decompression_threads"\n  --shared-thread-odirect-output "$shared_thread_odirect_output"\n  --output-legacy-stats "$output_legacy_stats"\n  --num-unknown-barcodes-reported "$num_unknown_barcodes_reported"\n)\nif [[ -n "$force_arg" ]]; then\n  bcl_flags+=("$force_arg")\nfi\n\nprintf \'bcl-convert command:\' >> "$log_path"\nprintf \' %q\' singularity exec "${singularity_bind_args[@]}" "$container_uri" bcl-convert "${bcl_flags[@]}" >> "$log_path"\nprintf \'\\n\' >> "$log_path"\nsingularity exec "${singularity_bind_args[@]}" "$container_uri" bcl-convert "${bcl_flags[@]}" >> "$log_path" 2>&1\n\ntest -s "$fastq_list"\ntest -s "$demux_stats"\nmkdir -p "$(dirname "$done_path")"\ntouch "$done_path"\necho "run_bclconvert_lane L$(printf \'%03d\' "$lane_number") finished: $(date -Is)" >> "$log_path"\n""", encoding="utf-8")\nrun_lane_helper.chmod(0o755)\n\nmerge_helper = scripts_dir / "dyec_merge_bclconvert_lanes.py"\nmerge_helper.write_text(r"""#!/usr/bin/env python3\nfrom __future__ import annotations\n\nimport argparse\nimport csv\nimport os\nimport shutil\nfrom pathlib import Path\n\n\ndef parse_args():\n    parser = argparse.ArgumentParser(description="Merge DYEC lane-split BCL Convert outputs.")\n    parser.add_argument("--lane-fastq-root", required=True)\n    parser.add_argument("--final-fastq-dir", required=True)\n    parser.add_argument("--report-dir", required=True)\n    parser.add_argument("--lanes", required=True)\n    parser.add_argument("--done", required=True)\n    parser.add_argument("--log", required=True)\n    return parser.parse_args()\n\n\ndef read_csv(path: Path, *, required: bool) -> tuple[list[str], list[dict[str, str]]]:\n    if not path.exists():\n        if required:\n            raise SystemExit(f"ERROR: missing required BCL Convert report: {path}")\n        return [], []\n    with path.open("r", encoding="utf-8-sig", newline="") as handle:\n        reader = csv.DictReader(handle)\n        fieldnames = reader.fieldnames or []\n        if required and not fieldnames:\n            raise SystemExit(f"ERROR: report has no header: {path}")\n        return fieldnames, [dict(row) for row in reader]\n\n\ndef write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, str]]) -> None:\n    if not fieldnames:\n        return\n    path.parent.mkdir(parents=True, exist_ok=True)\n    with path.open("w", encoding="utf-8", newline="") as handle:\n        writer = csv.DictWriter(handle, fieldnames=fieldnames, lineterminator="\\n")\n        writer.writeheader()\n        writer.writerows(rows)\n\n\ndef merge_report(lane_dirs: list[Path], report_name: str, dest: Path, *, required: bool) -> None:\n    merged_header: list[str] | None = None\n    merged_rows: list[dict[str, str]] = []\n    for lane_dir in lane_dirs:\n        header, rows = read_csv(lane_dir / "Reports" / report_name, required=required)\n        if not header:\n            continue\n        if merged_header is None:\n            merged_header = header\n        elif header != merged_header:\n            raise SystemExit(f"ERROR: {report_name} header mismatch in {lane_dir / \'Reports\' / report_name}")\n        merged_rows.extend(rows)\n    if merged_header is None:\n        if required:\n            raise SystemExit(f"ERROR: no lane reports found for {report_name}")\n        return\n    write_csv(dest, merged_header, merged_rows)\n\n\ndef move_lane_fastqs(lane_dirs: list[Path], final_fastq_dir: Path) -> dict[str, str]:\n    moved: dict[str, str] = {}\n    by_name: dict[str, str] = {}\n    final_fastq_dir.mkdir(parents=True, exist_ok=True)\n    for lane_dir in lane_dirs:\n        if not lane_dir.is_dir():\n            raise SystemExit(f"ERROR: missing lane output directory: {lane_dir}")\n        for src in sorted(lane_dir.rglob("*.fastq.gz")):\n            rel = src.relative_to(lane_dir)\n            if rel.parts and rel.parts[0] == "Reports":\n                continue\n            dst = final_fastq_dir / rel\n            dst.parent.mkdir(parents=True, exist_ok=True)\n            if dst.exists():\n                raise SystemExit(f"ERROR: refusing to overwrite merged FASTQ: {dst}")\n            src_abs = str(src.resolve())\n            src_text = str(src)\n            os.replace(src, dst)\n            dst_text = str(dst)\n            moved[src_abs] = dst_text\n            moved[src_text] = dst_text\n            by_name[src.name] = dst_text\n    moved.update({f"__BASENAME__/{name}": path for name, path in by_name.items()})\n    return moved\n\n\ndef copy_lane_artifacts(lane_dirs: list[Path], report_dir: Path) -> None:\n    by_lane_root = report_dir / "by_lane"\n    for lane_dir in lane_dirs:\n        lane_dest = by_lane_root / lane_dir.name\n        lane_dest.mkdir(parents=True, exist_ok=True)\n        for child in sorted(lane_dir.iterdir()):\n            if child.is_file() and child.name.endswith(".fastq.gz"):\n                continue\n            dest = lane_dest / child.name\n            if child.is_dir():\n                if dest.exists():\n                    shutil.rmtree(dest)\n                shutil.copytree(child, dest, ignore=shutil.ignore_patterns("*.fastq.gz"))\n            elif child.is_file():\n                shutil.copy2(child, dest)\n\n\ndef rewrite_fastq_path(value: str, lane_dirs: list[Path], moved: dict[str, str]) -> str:\n    text = str(value or "").strip()\n    if not text:\n        return text\n    if text in moved:\n        return moved[text]\n    path = Path(text)\n    try:\n        resolved = str(path.resolve())\n    except OSError:\n        resolved = text\n    if resolved in moved:\n        return moved[resolved]\n    basename_key = "__BASENAME__/" + path.name\n    if basename_key in moved:\n        return moved[basename_key]\n    for lane_dir in lane_dirs:\n        candidate = lane_dir / text\n        if str(candidate) in moved:\n            return moved[str(candidate)]\n        try:\n            candidate_resolved = str(candidate.resolve())\n        except OSError:\n            candidate_resolved = str(candidate)\n        if candidate_resolved in moved:\n            return moved[candidate_resolved]\n    if text.endswith(".fastq.gz"):\n        raise SystemExit(f"ERROR: FASTQ listed by BCL Convert was not produced for merge: {text}")\n    return text\n\n\ndef merge_fastq_list(lane_dirs: list[Path], dest: Path, moved: dict[str, str]) -> None:\n    merged_header: list[str] | None = None\n    merged_rows: list[dict[str, str]] = []\n    for lane_dir in lane_dirs:\n        header, rows = read_csv(lane_dir / "Reports" / "fastq_list.csv", required=True)\n        if merged_header is None:\n            merged_header = header\n        elif header != merged_header:\n            raise SystemExit(f"ERROR: fastq_list.csv header mismatch in {lane_dir}")\n        for row in rows:\n            for key in ("Read1File", "Read2File", "READ1FILE", "READ2FILE", "Read1_File", "Read2_File"):\n                if key in row:\n                    row[key] = rewrite_fastq_path(row[key], lane_dirs, moved)\n            merged_rows.append(row)\n    if merged_header is None:\n        raise SystemExit("ERROR: no lane fastq_list.csv files found")\n    write_csv(dest, merged_header, merged_rows)\n\n\ndef main() -> int:\n    args = parse_args()\n    lane_fastq_root = Path(args.lane_fastq_root)\n    final_fastq_dir = Path(args.final_fastq_dir)\n    report_dir = Path(args.report_dir)\n    log_path = Path(args.log)\n    done_path = Path(args.done)\n    lanes = [lane for lane in args.lanes.split(",") if lane]\n    if not lanes:\n        raise SystemExit("ERROR: no BCL lanes were provided to merge")\n    lane_dirs = [lane_fastq_root / lane for lane in lanes]\n    report_dir.mkdir(parents=True, exist_ok=True)\n    log_path.parent.mkdir(parents=True, exist_ok=True)\n    with log_path.open("a", encoding="utf-8") as log:\n        print(f"DYEC lane merge lanes: {\',\'.join(lanes)}", file=log)\n        print(f"DYEC lane merge root: {lane_fastq_root}", file=log)\n        print(f"DYEC final fastq dir: {final_fastq_dir}", file=log)\n    moved = move_lane_fastqs(lane_dirs, final_fastq_dir)\n    copy_lane_artifacts(lane_dirs, report_dir)\n    merge_fastq_list(lane_dirs, report_dir / "fastq_list.csv", moved)\n    merge_report(lane_dirs, "Demultiplex_Stats.csv", report_dir / "Demultiplex_Stats.csv", required=True)\n    merge_report(lane_dirs, "Top_Unknown_Barcodes.csv", report_dir / "Top_Unknown_Barcodes.csv", required=False)\n    merge_report(lane_dirs, "Index_Hopping_Counts.csv", report_dir / "Index_Hopping_Counts.csv", required=False)\n    done_path.parent.mkdir(parents=True, exist_ok=True)\n    done_path.touch()\n    return 0\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n""", encoding="utf-8")\nmerge_helper.chmod(0o755)\n\nlane_globals_marker = \'BCL_CONTAINER_URI = f"docker://nfcore/bclconvert:{BCL_RUNTIME_VERSION}"\\n\\n\\nlocalrules:\'\nlane_globals = r"""\nimport json\n\nBCL_CONTAINER_URI = f"docker://nfcore/bclconvert:{BCL_RUNTIME_VERSION}"\nBCL_OUTPUT_LEGACY_STATS = _bool(BCLCFG.get("output_legacy_stats", False), False)\nBCL_NUM_UNKNOWN_BARCODES_REPORTED = _intish(BCLCFG.get("num_unknown_barcodes_reported", 1000), 1000)\n# Untested pending feature: optional sample-sheet setting injection is dormant unless config supplies values.\nBCL_SAMPLE_SHEET_SETTING_CONFIG_KEYS = {\n    "AdapterRead1": "adapter_read1",\n    "AdapterRead2": "adapter_read2",\n    "AdapterBehavior": "adapter_behavior",\n    "AdapterStringency": "adapter_stringency",\n    "MinimumAdapterOverlap": "minimum_adapter_overlap",\n    "BarcodeMismatchesIndex1": "barcode_mismatches_index1",\n    "BarcodeMismatchesIndex2": "barcode_mismatches_index2",\n    "CreateFastqForIndexReads": "create_fastq_for_index_reads",\n    "MinimumTrimmedReadLength": "minimum_trimmed_read_length",\n    "MaskShortReads": "mask_short_reads",\n    "OverrideCycles": "override_cycles",\n    "SoftwareVersion": "software_version",\n    "TrimUMI": "trim_umi",\n    "NoLaneSplitting": "no_lane_splitting",\n}\n\n\ndef _bcl_mapping(value, *, name):\n    if value in (None, "", "None"):\n        return {}\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str):\n        try:\n            parsed = json.loads(value)\n        except json.JSONDecodeError as exc:\n            raise WorkflowError(f"bclconvert.{name} must be a mapping or JSON object string") from exc\n        if not isinstance(parsed, dict):\n            raise WorkflowError(f"bclconvert.{name} must be a mapping or JSON object string")\n        return parsed\n    raise WorkflowError(f"bclconvert.{name} must be a mapping or JSON object string")\n\n\nBCL_SAMPLE_SHEET_SETTINGS = {\n    canonical: str(BCLCFG.get(config_key, "") or "").strip()\n    for canonical, config_key in BCL_SAMPLE_SHEET_SETTING_CONFIG_KEYS.items()\n    if str(BCLCFG.get(config_key, "") or "").strip()\n}\nBCL_SAMPLE_SHEET_SETTINGS.update(_bcl_mapping(BCLCFG.get("sample_sheet_settings", {}), name="sample_sheet_settings"))\nBCL_SAMPLE_SHEET_SETTINGS_BY_LANE = _bcl_mapping(\n    BCLCFG.get("sample_sheet_settings_by_lane", {}), name="sample_sheet_settings_by_lane"\n)\nBCL_SAMPLE_SHEET_SETTINGS_JSON = json.dumps(BCL_SAMPLE_SHEET_SETTINGS, sort_keys=True)\nBCL_SAMPLE_SHEET_SETTINGS_BY_LANE_JSON = json.dumps(BCL_SAMPLE_SHEET_SETTINGS_BY_LANE, sort_keys=True)\n\nDYEC_BCLCONVERT_LANE_SPLIT_PATCH = True\nBCL_LANE_ROOT = Path(BCL_RUN_DIR) / "Data" / "Intensities" / "BaseCalls"\nif BCL_TARGET_REQUESTED:\n    if not BCL_LANE_ROOT.is_dir():\n        raise WorkflowError(f"BCL run directory is missing lane root: {BCL_LANE_ROOT}")\n    BCL_LANES = sorted(\n        path.name\n        for path in BCL_LANE_ROOT.iterdir()\n        if path.is_dir() and re.fullmatch(r"L[0-9][0-9][0-9]", path.name)\n    )\n    if not BCL_LANES:\n        raise WorkflowError(f"BCL run directory has no L### lane directories under {BCL_LANE_ROOT}")\nelse:\n    BCL_LANES = []\nBCL_LANE_FASTQ_ROOT = f"{BCL_ROOT}/lane_fastqs"\nBCL_LANE_REPORT_ROOT = f"{BCL_ROOT}/lane_reports"\nBCL_LANE_DONE_FILES = expand(f"{BCL_LANE_REPORT_ROOT}/{{lane}}/bclconvert.done", lane=BCL_LANES)\nBCL_LANE_FASTQ_LIST_FILES = expand(f"{BCL_LANE_FASTQ_ROOT}/{{lane}}/Reports/fastq_list.csv", lane=BCL_LANES)\nBCL_LANE_DEMUX_STATS_FILES = expand(f"{BCL_LANE_FASTQ_ROOT}/{{lane}}/Reports/Demultiplex_Stats.csv", lane=BCL_LANES)\nBCL_LANE_SAMPLE_SHEET_FILES = expand(f"{BCL_LANE_REPORT_ROOT}/{{lane}}/SampleSheet.csv", lane=BCL_LANES)\n\n\nlocalrules:"""\nlane_rule = r"""\nrule run_bclconvert_lane:\n    input:\n        validated=BCL_VALIDATE_OK,\n        sample_sheet=BCL_NORMALIZED_SAMPLE_SHEET,\n    output:\n        done=f"{BCL_LANE_REPORT_ROOT}/{{lane}}/bclconvert.done",\n        fastq_list=f"{BCL_LANE_FASTQ_ROOT}/{{lane}}/Reports/fastq_list.csv",\n        demux_stats=f"{BCL_LANE_FASTQ_ROOT}/{{lane}}/Reports/Demultiplex_Stats.csv",\n        lane_sample_sheet=f"{BCL_LANE_REPORT_ROOT}/{{lane}}/SampleSheet.csv",\n    wildcard_constraints:\n        lane="L[0-9][0-9][0-9]",\n    threads:\n        BCL_THREADS\n    resources:\n        partition=BCL_PARTITION,\n        vcpu=BCL_THREADS,\n        threads=BCL_THREADS,\n        mem_mb=BCL_MEM_MB,\n        tmpdir=BCL_TMPDIR,\n        exclusive="--exclusive",\n    params:\n        cluster_sample=lambda wildcards: f"run_bclconvert_{wildcards.lane}",\n        run_dir=BCL_RUN_DIR,\n        container_uri=BCL_CONTAINER_URI,\n        tmpdir=BCL_TMPDIR,\n        lane_number=lambda wildcards: str(int(wildcards.lane[1:])),\n        lane_output_dir=lambda wildcards: f"{BCL_LANE_FASTQ_ROOT}/{wildcards.lane}",\n        parallel_tiles=BCL_PARALLEL_TILES,\n        conversion_threads=BCL_CONVERSION_THREADS,\n        compression_threads=BCL_COMPRESSION_THREADS,\n        decompression_threads=BCL_DECOMPRESSION_THREADS,\n        fastq_gzip_compression_level=BCL_FASTQ_GZIP_COMPRESSION_LEVEL,\n        shared_thread_odirect_output="true" if BCL_SHARED_THREAD_ODIRECT_OUTPUT else "false",\n        output_legacy_stats="true" if BCL_OUTPUT_LEGACY_STATS else "false",\n        num_unknown_barcodes_reported=BCL_NUM_UNKNOWN_BARCODES_REPORTED,\n        sample_sheet_settings_json=BCL_SAMPLE_SHEET_SETTINGS_JSON,\n        sample_sheet_settings_by_lane_json=BCL_SAMPLE_SHEET_SETTINGS_BY_LANE_JSON,\n        force="-f" if BCL_FORCE else "",\n        strict_mode="true" if BCL_STRICT_MODE else "false",\n        first_tile_only="true" if BCL_FIRST_TILE_ONLY else "false",\n        sampleproject_subdirectories="true" if BCL_SAMPLEPROJECT_SUBDIRS else "false",\n    log:\n        f"{BCL_LOG_DIR}/run_bclconvert.{{lane}}.log",\n    benchmark:\n        f"{BCL_BENCH_DIR}/run_bclconvert.{{lane}}.bench.tsv",\n    shell:\n        "TMPDIR={params.tmpdir:q} bash workflow/scripts/dyec_run_bclconvert_lane.sh "\n        "{params.container_uri:q} {params.run_dir:q} {params.lane_output_dir:q} {input.sample_sheet:q} "\n        "{params.lane_number:q} {output.lane_sample_sheet:q} {params.strict_mode:q} "\n        "{params.first_tile_only:q} {params.sampleproject_subdirectories:q} "\n        "{params.fastq_gzip_compression_level:q} {params.parallel_tiles:q} "\n        "{params.conversion_threads:q} {params.compression_threads:q} "\n        "{params.decompression_threads:q} {params.shared_thread_odirect_output:q} "\n        "{params.output_legacy_stats:q} {params.num_unknown_barcodes_reported:q} "\n        "{params.sample_sheet_settings_json:q} {params.sample_sheet_settings_by_lane_json:q} "\n        "{params.force:q} {threads:q} {log:q} {output.fastq_list:q} "\n        "{output.demux_stats:q} {output.done:q}"\n\n\nrule run_bclconvert:\n    input:\n        validated=BCL_VALIDATE_OK,\n        sample_sheet=BCL_NORMALIZED_SAMPLE_SHEET,\n        lane_done=BCL_LANE_DONE_FILES,\n        fastq_lists=BCL_LANE_FASTQ_LIST_FILES,\n        demux_stats=BCL_LANE_DEMUX_STATS_FILES,\n        lane_sample_sheets=BCL_LANE_SAMPLE_SHEET_FILES,\n    output:\n        done=BCL_DONE,\n        fastq_list=f"{BCL_REPORT_DIR}/fastq_list.csv",\n        demux_stats=f"{BCL_REPORT_DIR}/Demultiplex_Stats.csv",\n    threads:\n        1\n    resources:\n        partition=BCL_PARTITION,\n        vcpu=1,\n        threads=1,\n        mem_mb=3000,\n        tmpdir=BCL_TMPDIR,\n    params:\n        cluster_sample="run_bclconvert_merge_lanes",\n        lanes=",".join(BCL_LANES),\n        lane_fastq_root=BCL_LANE_FASTQ_ROOT,\n        final_fastq_dir=BCL_FASTQ_DIR,\n        report_dir=BCL_REPORT_DIR,\n    log:\n        f"{BCL_LOG_DIR}/run_bclconvert.merge_lanes.log",\n    benchmark:\n        f"{BCL_BENCH_DIR}/run_bclconvert.merge_lanes.bench.tsv",\n    shell:\n        "python workflow/scripts/dyec_merge_bclconvert_lanes.py "\n        "--lane-fastq-root {params.lane_fastq_root:q} "\n        "--final-fastq-dir {params.final_fastq_dir:q} "\n        "--report-dir {params.report_dir:q} "\n        "--lanes {params.lanes:q} "\n        "--done {output.done:q} "\n        "--log {log:q} >> {log:q} 2>&1 && "\n        "test -s {output.fastq_list:q} && test -s {output.demux_stats:q}"\n"""\n\ntext = rule_path.read_text(encoding="utf-8")\nif "DYEC_BCLCONVERT_LANE_SPLIT_PATCH = True" not in text:\n    if lane_globals_marker not in text:\n        raise SystemExit(f"[ERROR] BCL Convert lane globals insertion point not found in {rule_path}")\n    text = text.replace(lane_globals_marker, lane_globals, 1)\n\nlocalrules_marker = "localrules:\\n    bclconvert_validate_inputs,\\n"\nlocalrules_patch = (\n    "localrules:\\n"\n    "    bclconvert_validate_inputs,\\n"\n    "    run_bclconvert,\\n"\n    "    bclconvert_metrics_summary,\\n"\n    "    bclconvert_generate_units_tsv,\\n"\n)\nif "run_bclconvert,\\n    bclconvert_metrics_summary" not in text:\n    if localrules_marker not in text:\n        raise SystemExit(f"[ERROR] BCL Convert localrules insertion point not found in {rule_path}")\n    text = text.replace(localrules_marker, localrules_patch, 1)\n\nstart_marker = "\\nrule run_bclconvert:\\n"\nend_marker = "\\n\\nrule bclconvert_generate_units_tsv:"\nif "rule run_bclconvert_lane:" not in text:\n    start = text.find(start_marker)\n    end = text.find(end_marker, start + len(start_marker))\n    if start < 0 or end < 0:\n        raise SystemExit(f"[ERROR] BCL Convert run_bclconvert rule block not found in {rule_path}")\n    text = text[:start] + "\\n" + lane_rule + text[end:]\n\nrule_path.write_text(text, encoding="utf-8")\nprint(\n    "[INFO] Patched BCL Convert direct lane-split rules in "\n    f"{rule_path}; helpers={prepare_lane_samplesheet},{run_lane_helper},{merge_helper}"\n)\n'
-
-
-@dataclass
-class RemoteConfig:
-    stage_dir: str
-    samples_path: str
-    units_path: str
-
-
-@dataclass
+@dataclass(frozen=True)
 class WorkflowLaunchInfo:
     session_name: str
+    tmux_session_name: str
     run_dir: str
     repo_path: str
+    dy_command: str
+    controller_target: ControllerTargetReceipt
+    target_identity: Optional[dict[str, object]] = None
+    continuation_receipt: Optional[dict[str, object]] = None
+    continuation_pending: Optional[dict[str, object]] = None
 
 
-def normalize_remote_path(path: str) -> str:
+def normalize_remote_path(path: str, *, remote_user: str = "ubuntu") -> str:
     if path.startswith("~/"):
-        return path.replace("~/", "/home/ubuntu/", 1)
+        return path.replace("~/", f"/home/{remote_user}/", 1)
     if path == "~":
-        return "/home/ubuntu"
+        return f"/home/{remote_user}"
     return path
 
 
-def parse_remote_config(stdout: str) -> RemoteConfig:
-    stage_dir = samples_path = units_path = None
-    for line in stdout.splitlines():
-        if line.startswith("__DAYLILY_STAGE_DIR__="):
-            stage_dir = line.split("=", 1)[1].strip()
-        elif line.startswith("__DAYLILY_STAGE_SAMPLES__="):
-            samples_path = line.split("=", 1)[1].strip()
-        elif line.startswith("__DAYLILY_STAGE_UNITS__="):
-            units_path = line.split("=", 1)[1].strip()
-        elif line.startswith("__DAYLILY_ERROR__="):
-            raise CommandError(f"Remote lookup failed: {line.split('=', 1)[1]}")
-    if not (stage_dir and samples_path and units_path):
-        raise CommandError("Unable to determine staged config paths on the head node.")
-    return RemoteConfig(stage_dir, samples_path, units_path)
+
+def _controller_target_path(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise CommandError(f"controller target {field} must be non-empty text")
+    if not value.startswith("/") or posixpath.normpath(value) != value:
+        raise CommandError(f"controller target {field} must be a canonical absolute path")
+    return value
+
+
+def _path_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def parse_controller_target(raw: str) -> ControllerTargetReceipt:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CommandError("controller target receipt is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise CommandError("controller target receipt must be a JSON object")
+    required = {
+        "schema_version",
+        "controller_id",
+        "pid",
+        "cwd",
+        "log_path",
+        "dag_path",
+        "analysis_root",
+        "status_attempt_id",
+    }
+    if set(payload) != required:
+        missing = sorted(required.difference(payload))
+        unexpected = sorted(set(payload).difference(required))
+        details = []
+        if missing:
+            details.append("missing " + ", ".join(missing))
+        if unexpected:
+            details.append("unexpected " + ", ".join(unexpected))
+        raise CommandError("controller target receipt fields are invalid: " + "; ".join(details))
+    if payload["schema_version"] != CONTROLLER_TARGET_SCHEMA_VERSION:
+        raise CommandError(
+            "controller target receipt schema must be " + CONTROLLER_TARGET_SCHEMA_VERSION
+        )
+    controller_id = payload["controller_id"]
+    if (
+        not isinstance(controller_id, str)
+        or not controller_id
+        or controller_id != controller_id.strip()
+    ):
+        raise CommandError("controller target controller_id must be non-empty text")
+    pid = payload["pid"]
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        raise CommandError("controller target pid must be a positive integer")
+    analysis_root = _controller_target_path(payload["analysis_root"], field="analysis_root")
+    cwd = _controller_target_path(payload["cwd"], field="cwd")
+    log_path = _controller_target_path(payload["log_path"], field="log_path")
+    dag_path = _controller_target_path(payload["dag_path"], field="dag_path")
+    if cwd != f"{analysis_root}/daylily-omics-analysis":
+        raise CommandError(
+            "controller target cwd must be the daylily-omics-analysis clone at analysis_root"
+        )
+    if not _path_within(log_path, cwd):
+        raise CommandError("controller target log_path must be within cwd")
+    if not _path_within(dag_path, cwd):
+        raise CommandError("controller target dag_path must be within cwd")
+    if log_path == dag_path:
+        raise CommandError("controller target log_path and dag_path must be different")
+    status_attempt_id = payload["status_attempt_id"]
+    if not isinstance(status_attempt_id, str):
+        raise CommandError("controller target status_attempt_id must be a UUID")
+    try:
+        uuid.UUID(status_attempt_id)
+    except (ValueError, AttributeError) as exc:
+        raise CommandError("controller target status_attempt_id must be a UUID") from exc
+    return ControllerTargetReceipt(
+        schema_version=CONTROLLER_TARGET_SCHEMA_VERSION,
+        controller_id=controller_id,
+        pid=pid,
+        cwd=cwd,
+        log_path=log_path,
+        dag_path=dag_path,
+        analysis_root=analysis_root,
+        status_attempt_id=status_attempt_id,
+    )
 
 
 def parse_workflow_launch(stdout: str) -> WorkflowLaunchInfo:
-    session_name = run_dir = repo_path = None
+    session_name = tmux_session_name = run_dir = repo_path = dy_command = None
+    controller_target = None
+    target_identity = continuation_receipt = continuation_pending = None
     for line in stdout.splitlines():
         if line.startswith("__DAYLILY_SESSION__="):
             session_name = line.split("=", 1)[1].strip()
+        elif line.startswith("__DAYLILY_TMUX_SESSION__="):
+            tmux_session_name = line.split("=", 1)[1].strip()
         elif line.startswith("__DAYLILY_RUN_DIR__="):
             run_dir = line.split("=", 1)[1].strip()
         elif line.startswith("__DAYLILY_REPO_PATH__="):
             repo_path = line.split("=", 1)[1].strip()
+        elif line.startswith("__DAYLILY_DY_COMMAND__="):
+            dy_command = line.split("=", 1)[1].strip()
+        elif line.startswith("__DYEC_CONTROLLER_TARGET__="):
+            if controller_target is not None:
+                raise CommandError("workflow launch reported duplicate controller target receipts")
+            controller_target = parse_controller_target(line.split("=", 1)[1].strip())
+        elif line.startswith("__DYEC_WORKFLOW_TARGET__="):
+            if target_identity is not None:
+                raise CommandError("workflow launch reported duplicate target identities")
+            target_identity = json.loads(line.split("=", 1)[1])
+        elif line.startswith("__DYEC_CONTINUATION_RECEIPT__="):
+            if continuation_receipt is not None:
+                raise CommandError("workflow launch reported duplicate continuation receipts")
+            continuation_receipt = json.loads(line.split("=", 1)[1])
+        elif line.startswith("__DYEC_CONTINUATION_PENDING__="):
+            if continuation_pending is not None:
+                raise CommandError("workflow launch reported duplicate pending receipts")
+            continuation_pending = json.loads(line.split("=", 1)[1])
         elif line.startswith("__DAYLILY_ERROR__="):
             raise CommandError(line.split("=", 1)[1])
-    if not (session_name and run_dir and repo_path):
+    if not (
+        session_name
+        and tmux_session_name
+        and run_dir
+        and repo_path
+        and dy_command
+        and controller_target
+    ):
         raise CommandError("Tmux session creation did not report success.")
-    return WorkflowLaunchInfo(session_name=session_name, run_dir=run_dir, repo_path=repo_path)
-
-
-def discover_stage_config(
-    instance_id: str,
-    profile: str,
-    region: str,
-    stage_dir: Optional[str],
-    stage_base: str,
-) -> RemoteConfig:
-    remote_wait_seconds = max(1, STAGE_CONFIG_DISCOVERY_TIMEOUT_SECONDS - 15)
-    if stage_dir:
-        target_dir = normalize_remote_path(stage_dir.rstrip("/"))
-        script = f"""
-set -euo pipefail
-if [[ "$(id -un)" != "ubuntu" ]]; then
-  echo "__DAYLILY_ERROR__=wrong_user"
-  exit 5
-fi
-STAGE_DIR={shlex.quote(target_dir)}
-WAIT_DEADLINE=$((SECONDS + {remote_wait_seconds}))
-last_error=missing_stage_dir
-found_config=false
-while true; do
-  if [[ -d "$STAGE_DIR" ]]; then
-    samples_file=$(ls -1 "$STAGE_DIR"/*_samples.tsv 2>/dev/null | head -n 1 || true)
-    units_file=$(ls -1 "$STAGE_DIR"/*_units.tsv 2>/dev/null | head -n 1 || true)
-    if [[ -n "$samples_file" && -n "$units_file" ]]; then
-      echo "__DAYLILY_STAGE_DIR__=$STAGE_DIR"
-      echo "__DAYLILY_STAGE_SAMPLES__=$samples_file"
-      echo "__DAYLILY_STAGE_UNITS__=$units_file"
-      found_config=true
-      break
-    fi
-    last_error=missing_config
-  else
-    last_error=missing_stage_dir
-  fi
-  if (( SECONDS >= WAIT_DEADLINE )); then
-    echo "__DAYLILY_ERROR__=$last_error"
-    if [[ "$last_error" == "missing_stage_dir" ]]; then
-      exit 2
-    fi
-    exit 3
-  fi
-  sleep 5
-done
-if [[ "$found_config" == "true" ]]; then
-  true
-fi
-"""
-    else:
-        stage_base_norm = normalize_remote_path(stage_base.rstrip("/"))
-        script = f"""
-set -euo pipefail
-if [[ "$(id -un)" != "ubuntu" ]]; then
-  echo "__DAYLILY_ERROR__=wrong_user"
-  exit 5
-fi
-STAGE_BASE={shlex.quote(stage_base_norm)}
-if [[ ! -d "$STAGE_BASE" ]]; then
-  echo "__DAYLILY_ERROR__=missing_stage_base"
-  exit 2
-fi
-WAIT_DEADLINE=$((SECONDS + {remote_wait_seconds}))
-last_error=no_stage_runs
-found_config=false
-while true; do
-  latest_dir=$(ls -1dt "$STAGE_BASE"/*/ 2>/dev/null | head -n 1 || true)
-  if [[ -n "$latest_dir" ]]; then
-    samples_file=$(ls -1 "$latest_dir"/*_samples.tsv 2>/dev/null | head -n 1 || true)
-    units_file=$(ls -1 "$latest_dir"/*_units.tsv 2>/dev/null | head -n 1 || true)
-    if [[ -n "$samples_file" && -n "$units_file" ]]; then
-      echo "__DAYLILY_STAGE_DIR__=$latest_dir"
-      echo "__DAYLILY_STAGE_SAMPLES__=$samples_file"
-      echo "__DAYLILY_STAGE_UNITS__=$units_file"
-      found_config=true
-      break
-    fi
-    last_error=missing_config
-  else
-    last_error=no_stage_runs
-  fi
-  if (( SECONDS >= WAIT_DEADLINE )); then
-    echo "__DAYLILY_ERROR__=$last_error"
-    if [[ "$last_error" == "missing_config" ]]; then
-      exit 4
-    fi
-    exit 3
-  fi
-  sleep 5
-done
-if [[ "$found_config" == "true" ]]; then
-  true
-fi
-"""
-
-    result = run_shell(
-        instance_id,
-        region,
-        script,
-        profile=profile,
-        timeout=STAGE_CONFIG_DISCOVERY_TIMEOUT_SECONDS,
-        comment="Discover staged config",
+    if controller_target.controller_id != tmux_session_name:
+        raise CommandError("workflow tmux session and controller target identifiers disagree")
+    expected_analysis_root = posixpath.dirname(repo_path)
+    if (
+        controller_target.cwd != repo_path
+        or controller_target.analysis_root != expected_analysis_root
+    ):
+        raise CommandError("workflow paths and controller target paths disagree")
+    return WorkflowLaunchInfo(
+        session_name=session_name,
+        tmux_session_name=tmux_session_name,
+        run_dir=run_dir,
+        repo_path=repo_path,
+        dy_command=dy_command,
+        controller_target=controller_target,
+        target_identity=target_identity,
+        continuation_receipt=continuation_receipt,
+        continuation_pending=continuation_pending,
     )
-    if result.stdout:
-        print(result.stdout, end="")
-    if result.stderr:
-        print(result.stderr, file=sys.stderr, end="")
-    return parse_remote_config(result.stdout)
-
-
-def format_list(values: List[str]) -> str:
-    quoted = ",".join(f"'{value.strip()}'" for value in values if value.strip())
-    return f"[{quoted}]"
 
 
 def build_default_command(
     target: str,
     genome: str,
     jobs: int,
-    aligners: List[str],
-    dedupers: List[str],
-    snv_callers: List[str],
-    sv_callers: List[str],
     containerized: bool,
     dry_run: bool,
     extra: Optional[str],
+    producer_overrides: Mapping[str, str | bool | None] | None = None,
 ) -> str:
-    config_args = [
-        f"genome_build={genome}",
-        f"aligners={format_list(aligners)}",
-        f"dedupers={format_list(dedupers)}",
-        f"snv_callers={format_list(snv_callers)}",
-    ]
-    if sv_callers:
-        config_args.append(f"sv_callers={format_list(sv_callers)}")
     command = [
         "DAY_CONTAINERIZED=true" if containerized else "DAY_CONTAINERIZED=false",
-        "bin/day_run",
-        target,
-        "-p",
-        "-k",
-        f"-j {jobs}",
-        "--config",
-        " ".join(config_args),
+        "dy-r", target, "--inputs-json config/controller_analysis_units_inputs.json", "-p", "-k", f"-j {jobs}",
     ]
     if dry_run:
         command.append("-n")
     if extra:
         command.append(extra)
-    return " ".join(command)
+    try:
+        return normalize_dyr_preflight_options(
+            " ".join(command),
+            overrides=producer_overrides,
+        )
+    except DyrPreflightOptionsError as exc:
+        raise CommandError(str(exc)) from exc
+
+
+def dy_command_has_dry_run_flag(command: str) -> bool:
+    """Return whether a normalized dy-r command includes a dry-run flag."""
+
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    return any(
+        token in {"--dry-run", "--dryrun"}
+        or (token.startswith("-") and not token.startswith("--") and "n" in token[1:])
+        for token in tokens
+    )
+
+
+def apply_workflow_execution_options(
+    command: str,
+    *,
+    dry_run: bool,
+    rerun_triggers: List[str],
+) -> str:
+    """Apply public controller execution options to exactly one dy-r command.
+
+    `--dry-run` and `--rerun-triggers` are controller contracts, so they must
+    affect custom ``--dy-command`` values as well as DYEC's default command.
+    Existing caller-supplied rerun triggers are retained only when the public
+    option is omitted; supplying both forms is rejected rather than silently
+    composing two conflicting trigger declarations.
+    """
+
+    if not dry_run and not rerun_triggers:
+        return command
+    try:
+        tokens = split_shell_command(command)
+    except ValueError as exc:
+        raise CommandError(f"Unable to parse --dy-command: {exc}") from exc
+
+    executor_indexes = [index for index, token in enumerate(tokens) if token in DYR_EXECUTABLES]
+    if len(executor_indexes) != 1:
+        raise CommandError(
+            "--dry-run and --rerun-triggers require exactly one dy-r or bin/day_run command."
+        )
+    executor_index = executor_indexes[0]
+    segment_end = next(
+        (
+            index
+            for index in range(executor_index + 1, len(tokens))
+            if tokens[index] in {";", "&&", "||"}
+        ),
+        len(tokens),
+    )
+    command_segment = tokens[executor_index:segment_end]
+    has_dry_run = any(
+        token in {"--dry-run", "--dryrun"}
+        or (token.startswith("-") and not token.startswith("--") and "n" in token[1:])
+        for token in command_segment
+    )
+    has_rerun_triggers = any(
+        token == "--rerun-triggers" or token.startswith("--rerun-triggers=")
+        for token in command_segment
+    )
+    if rerun_triggers and has_rerun_triggers:
+        raise CommandError(
+            "--rerun-triggers cannot be combined with --rerun-triggers embedded in --dy-command."
+        )
+
+    injected: List[str] = []
+    if rerun_triggers:
+        injected.extend(("--rerun-triggers", *rerun_triggers))
+    if dry_run and not has_dry_run:
+        injected.append("-n")
+    if not injected:
+        return command
+    return join_shell_command(tokens[:segment_end] + injected + tokens[segment_end:])
+
+
+def _normalize_payload_staging_s3_uri(value: str) -> str:
+    cleaned = str(value or "").strip().rstrip("/")
+    if not cleaned.startswith("s3://"):
+        raise CommandError("--payload-staging-s3-uri must be an s3:// URI.")
+    bucket_and_key = cleaned[len("s3://") :]
+    if not bucket_and_key or "/" not in bucket_and_key:
+        raise CommandError("--payload-staging-s3-uri must include a bucket and prefix.")
+    return cleaned
+
+
+def _write_text_payload(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def stage_workflow_launch_payload(
+    *,
+    pipeline_script: str,
+    args: argparse.Namespace,
+    cluster_name: str,
+    analysis_id: str,
+    inputs_json_content: Optional[str],
+    inputs_receipt: Optional[Mapping[str, object]],
+) -> str:
+    """Upload a workflow launch payload tarball and return its S3 URI."""
+
+    if not args.payload_staging_s3_uri:
+        raise CommandError("payload staging requires --payload-staging-s3-uri")
+    staging_root = _normalize_payload_staging_s3_uri(args.payload_staging_s3_uri)
+    destination = (
+        f"{staging_root}/dyec-workflow-launch-payload/{cluster_name}/"
+        f"{analysis_id}/{uuid.uuid4().hex}/payload.tgz"
+    )
+    with tempfile.TemporaryDirectory(prefix="dyec-workflow-payload-") as tmpdir_text:
+        tmpdir = Path(tmpdir_text)
+        payload_root = tmpdir / "payload"
+        _write_text_payload(payload_root / "dyec-controller-launch.sh", pipeline_script)
+        if inputs_json_content is not None:
+            _write_text_payload(payload_root / "inputs" / "controller_analysis_units_inputs.json", inputs_json_content)
+        if inputs_receipt is not None:
+            _write_text_payload(payload_root / "inputs" / "dyec_inputs_stage_receipt.json",
+                                json.dumps(inputs_receipt, indent=2, sort_keys=True) + "\n")
+        manifest = {
+            "schema": "dyec.workflow_launch_payload.v1",
+            "analysis_id": analysis_id,
+            "cluster": cluster_name,
+            "repository": args.repository,
+            "git_tag": args.git_tag,
+            "input_contract": args.input_contract,
+            "dy_command": args.dy_command,
+            "inputs": ({"target": "config/controller_analysis_units_inputs.json"} if inputs_json_content is not None else None),
+            "files": sorted(
+                str(path.relative_to(payload_root))
+                for path in payload_root.rglob("*")
+                if path.is_file()
+            ),
+        }
+        _write_text_payload(
+            payload_root / "payload_manifest.json",
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        )
+        tar_path = tmpdir / "payload.tgz"
+        with tarfile.open(tar_path, "w:gz") as archive:
+            archive.add(payload_root, arcname=".")
+        run_command(
+            ["aws", "s3", "cp", str(tar_path), destination],
+            capture_output=True,
+            env=aws_env(profile=args.profile, region=args.region),
+        )
+    return destination
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -459,27 +630,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--profile", default=os.environ.get("AWS_PROFILE"))
     parser.add_argument("--region", help="AWS region for the cluster")
-    parser.add_argument("--cluster", help="ParallelCluster name")
+    parser.add_argument("--cluster", help="Exact ParallelCluster name")
+    parser.add_argument("--agent-id", help="Explicit stable caller identity for controller locking; no owner discovery.")
     parser.add_argument(
-        "--stage-dir",
-        help="Specific staging directory containing *_samples.tsv and *_units.tsv",
+        "--inputs-json",
+        help="Canonical analysis inputs JSON file",
     )
     parser.add_argument(
-        "--run-context-file",
-        help="Local runs.tsv file to write as config/runs.tsv for run-analysis workflows",
+        "--payload-staging-s3-uri",
+        help=(
+            "Explicit s3://bucket/prefix relay for large launch payloads. When set, DYEC "
+            "uploads controller scripts and local inputs there, then the headnode downloads "
+            "them into <analysis-root>/bin before starting tmux."
+        ),
     )
     parser.add_argument(
-        "--samples-file",
-        help="Local samples.tsv file to write as config/samples.tsv for sample-analysis workflows",
+        "--remote-user",
+        default="auto",
+        choices=("auto", "ubuntu", "ec2-user"),
+        help=(
+            "Headnode login user. auto selects from the cluster/platform class: "
+            "Ubuntu/intel DayOA headnodes use ubuntu; DRAGEN/RHEL-style headnodes use ec2-user."
+        ),
     )
     parser.add_argument(
-        "--units-file",
-        help="Local units.tsv file to write as config/units.tsv for sample-analysis workflows",
-    )
-    parser.add_argument(
-        "--stage-base",
-        default="/fsx/staging/staged_external_sequencing_data",
-        help="Base staging directory to scan when --stage-dir is omitted",
+        "--input-contract",
+        choices=("analysis_inputs_json", "none"),
+        default="analysis_inputs_json",
+        help="Explicit workflow input contract; analysis commands require analysis_inputs_json.",
     )
     parser.add_argument(
         "--no-input-staging",
@@ -491,17 +669,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-default-activation",
         dest="default_activation",
         action="store_false",
-        help="Do not run the standard dyoainit plus Slurm activation before --dy-command",
+        help="Do not run the standard dyoainit plus dy-a Slurm activation before --dy-command",
     )
     parser.add_argument(
-        "--bootstrap-test-config",
+        "--day-profile",
+        choices=("slurm", "slurm_rhel"),
+        default="slurm",
+        help="Explicit DayOA activation profile; slurm_rhel selects native DRAGEN.",
+    )
+    parser.add_argument(
+        "--analysis-lock",
+        dest="analysis_lock",
         action="store_true",
-        help="Copy DayOA bundled test samples and units into config/ before launch",
+        help="Acquire an analysis-root write lock for the controller before running dy-r.",
+    )
+    parser.add_argument(
+        "--no-analysis-lock",
+        dest="analysis_lock",
+        action="store_false",
+        help="Do not acquire an analysis-root write lock for this controller.",
     )
     parser.add_argument(
         "--session-name",
         help="Name of the tmux session to create on the head node. Defaults to --analysis-id.",
     )
+    parser.add_argument("--release-results-cache-on-success", action="store_true",
+                        help="Release eligible capsule data after successful live workflow finalization.")
     parser.add_argument(
         "--analysis-id",
         required=True,
@@ -510,7 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--executing-entity",
         "-u",
-        help="User or system identifier used under /fsx/analysis_results. Defaults to --cluster.",
+        help="Accountable executing entity. Mirror-enabled clusters always store the capsule under the cluster name.",
     )
     parser.add_argument(
         "--repository",
@@ -520,31 +713,56 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--git-tag",
         "-t",
-        default="main",
+        required=True,
         help="Git branch or tag to pass to day-clone",
     )
-    parser.add_argument("--project", help="Project/budget to supply to dyoainit")
     parser.add_argument(
-        "--skip-project-check",
-        dest="skip_project_check",
+        "--cluster-budget-name",
+        help="AWS Budget identity; when supplied it must exactly equal --cluster",
+    )
+    parser.add_argument(
+        "--project",
+        help="Deprecated alias for --cluster-budget-name",
+    )
+    parser.add_argument(
+        "--cost-center",
+        help="Active Slurm cost center; defaults to <cluster>-ccenter",
+    )
+    parser.add_argument(
+        "--pass-on-budget-exceeded",
         action="store_true",
-        help="Skip upstream project validation in dyoainit (default for the supported flow)",
+        help="Export DAY_PASS_ON_BUDGET_EXCEEDED for the cluster AWS Budget gate.",
     )
     parser.add_argument(
-        "--strict-project-check",
-        dest="skip_project_check",
-        action="store_false",
-        help="Enable upstream project validation in dyoainit",
+        "--skip-cluster-budget-check",
+        dest="skip_cluster_budget_check",
+        action="store_true",
+        help="Skip cluster-budget validation in dyoainit (default for the supported flow)",
     )
-    parser.add_argument("--genome", default="hg38")
+    parser.add_argument(
+        "--strict-cluster-budget-check",
+        dest="skip_cluster_budget_check",
+        action="store_false",
+        help="Enable cluster-budget validation in dyoainit",
+    )
+    parser.add_argument("--genome", help="Explicit activation genome; staged inputs declare settings.genome_build")
     parser.add_argument("--jobs", type=int, default=6)
-    parser.add_argument("--aligners", default="bwa2a")
-    parser.add_argument("--dedupers", default="dmd")
-    parser.add_argument("--snv-callers", default="deep")
-    parser.add_argument("--sv-callers", default="")
     parser.add_argument("--target", default="produce_snv_concordances")
     parser.add_argument("--dy-command", help="Override the dy-r command entirely")
+    parser.add_argument(
+        "--rerun-triggers",
+        action="append",
+        choices=RERUN_TRIGGER_CHOICES,
+        default=[],
+        help=(
+            "Explicit Snakemake rerun trigger to add to dy-r. Repeat for multiple triggers; "
+            "for example: --rerun-triggers mtime"
+        ),
+    )
     parser.add_argument("--snakemake-extra", help="Additional arguments appended to dy-r")
+    parser.add_argument("--produce-rulegraph", help="Pass true or false to dy-r")
+    parser.add_argument("--produce-filegraph", help="Pass true or false to dy-r")
+    parser.add_argument("--produce-dag", help="Pass true or false to dy-r")
     parser.add_argument(
         "--no-containerized",
         action="store_true",
@@ -552,7 +770,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--export-destination-s3-uri",
-        help="Full S3 prefix ending in <executing-entity>/<analysis-id>/ for auto-export",
+        help=(
+            "S3 auto-export destination. A full destination is preserved; an export root "
+            "is expanded to <root>/<cluster>/<analysis-id>/."
+        ),
     )
     parser.add_argument(
         "--export-trigger",
@@ -574,283 +795,630 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--artifact-registration-command-id",
-        default="",
-        help="Catalog command id whose artifact_registration policy should run after export",
+        "--reuse-existing-analysis-dir",
+        action="store_true",
+        help=(
+            "Continue an existing analysis directory without replacing it. Requires "
+            "--input-contract none and --no-input-staging."
+        ),
     )
     parser.add_argument(
-        "--dewey-url", default="", help="Dewey base URL for post-export registration"
+        "--reuse-local-git-ref",
+        action="store_true",
+        help=(
+            "For an existing-analysis continuation, resolve the explicit --git-tag "
+            "only from the existing local checkout; do not fetch from origin."
+        ),
     )
     parser.add_argument(
-        "--dewey-token-env",
-        default="",
-        help="Environment variable containing the Dewey bearer token",
+        "--reuse-local-git-commit",
+        default=None,
+        help=(
+            "Full immutable commit required to exist in the existing checkout. Requires "
+            "--reuse-existing-analysis-dir and --reuse-local-git-ref."
+        ),
     )
     parser.add_argument(
-        "--dewey-analysis-dir-external-object-id",
-        default="",
-        help="External object id for the exported daylily-omics-analysis S3 directory",
+        "--pinned-source-test-override",
+        metavar="REASON",
+        help=(
+            "Explicit test-only waiver for one already-dirty reused DayOA checkout. "
+            "Requires a non-secret reason, --reuse-existing-analysis-dir, "
+            "--reuse-local-git-ref, --reuse-local-git-commit, --dry-run, and no export."
+        ),
     )
-    parser.add_argument(
-        "--dewey-run-artifact-euid",
-        default="",
-        help="Dewey run artifact EUID linked to the exported analysis directory external object",
-    )
-    parser.add_argument(
-        "--dewey-ursa-analysis-euid",
-        default="",
-        help="Ursa analysis EUID linked to the exported analysis directory external object",
-    )
+    parser.add_argument("--revalidate-from-dry-attempt", help="Exact existing native dry capsule to revalidate without staging.")
+    parser.add_argument("--continue-from-dry-attempt", help="Exact native terminal dry attempt UUID.")
+    parser.add_argument("--expect-dry-proof-sha256", help="Expected immutable native dry-proof digest.")
+    parser.add_argument("--continuation-id", help="Caller UUID for one durable continuation intent.")
     parser.add_argument("--dry-run", action="store_true")
-    parser.set_defaults(skip_project_check=True, input_staging=True, default_activation=True)
+    parser.set_defaults(
+        skip_cluster_budget_check=True,
+        input_staging=True,
+        default_activation=True,
+        analysis_lock=True,
+    )
     return parser
 
 
-def validate_export_registration_args(args: argparse.Namespace) -> None:
+def validate_export_args(args: argparse.Namespace) -> None:
     if args.export_destination_s3_uri and args.export_trigger == "none":
         raise CommandError("--export-trigger must not be none when auto-export is requested.")
     if args.export_trigger != "none" and not args.export_destination_s3_uri:
         raise CommandError("--export-destination-s3-uri is required when --export-trigger is set.")
     if args.delete_on_export_success and not args.export_destination_s3_uri:
         raise CommandError("--delete-on-export-success requires --export-destination-s3-uri.")
-    if args.artifact_registration_command_id and args.export_trigger == "none":
-        raise CommandError("--artifact-registration-command-id requires an export trigger.")
-    if args.artifact_registration_command_id and not args.dewey_url:
-        raise CommandError("--dewey-url is required with --artifact-registration-command-id.")
-    if args.artifact_registration_command_id and not args.dewey_token_env:
-        raise CommandError("--dewey-token-env is required with --artifact-registration-command-id.")
-    if not args.artifact_registration_command_id and (args.dewey_url or args.dewey_token_env):
-        raise CommandError(
-            "--artifact-registration-command-id is required when Dewey registration options are set."
-        )
-    dewey_link_options = {
-        "--dewey-analysis-dir-external-object-id": args.dewey_analysis_dir_external_object_id,
-        "--dewey-run-artifact-euid": args.dewey_run_artifact_euid,
-        "--dewey-ursa-analysis-euid": args.dewey_ursa_analysis_euid,
-    }
-    if any(str(value or "").strip() for value in dewey_link_options.values()):
-        missing = [
-            option for option, value in dewey_link_options.items() if not str(value or "").strip()
-        ]
-        if missing:
-            raise CommandError(
-                "Dewey analysis-directory external-link options must be provided together: "
-                + ", ".join(missing)
-            )
-        if not args.artifact_registration_command_id:
-            raise CommandError(
-                "--artifact-registration-command-id is required with Dewey external-link options."
-            )
+
+
+def validate_controller_agent_id(value: Optional[str]) -> Optional[str]:
+    """Validate only an explicitly supplied stable caller identity; never infer an owner."""
+    if value is not None and (not isinstance(value, str) or re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value) is None):
+        raise CommandError("--agent-id must be 1-128 ASCII letters/digits or _ . : -, starting with a letter/digit")
+    return value
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    validate_controller_agent_id(args.agent_id)
+    try:
+        is_continuation = validate_flags(args)
+        if args.dy_command and (is_continuation or (
+            args.dry_run and (args.input_contract in {"analysis_inputs_json"} or args.revalidate_from_dry_attempt)
+            and args.analysis_lock and not args.pinned_source_test_override
+            and args.export_trigger == "none"
+        )):
+            literal_command_argv(args.dy_command)
+    except ContinuationError as exc:
+        raise CommandError(str(exc)) from exc
 
     if not args.profile:
         raise CommandError("AWS profile is required. Set AWS_PROFILE or use --profile.")
-    validate_export_registration_args(args)
+    from daylily_ec.aws.cost_centers import CostCenterError, validate_cost_center_name
+    from daylily_ec.cost_context import resolve_cost_context
 
+    if (
+        args.cluster_budget_name is not None
+        and args.project is not None
+        and args.cluster_budget_name != args.project
+    ):
+        raise CommandError(
+            "--cluster-budget-name and deprecated --project disagree; "
+            "provide one exact cluster budget identity"
+        )
+    if args.cost_center is not None:
+        try:
+            args.cost_center = validate_cost_center_name(args.cost_center)
+        except CostCenterError as exc:
+            raise CommandError(str(exc)) from exc
+    validate_export_args(args)
+    if args.reuse_existing_analysis_dir:
+        if args.replace_existing_analysis_dir:
+            raise CommandError(
+                "--reuse-existing-analysis-dir cannot be combined with "
+                "--replace-existing-analysis-dir."
+            )
+        if args.input_contract != "none" and not (args.dry_run and args.input_contract in {"analysis_inputs_json"}):
+            raise CommandError(
+                "--reuse-existing-analysis-dir requires --input-contract none, or "
+                "--dry-run --input-contract analysis_inputs_json for a fresh proof of preserved inputs."
+            )
+        if args.input_staging:
+            raise CommandError(
+                "--reuse-existing-analysis-dir requires --no-input-staging."
+            )
+        if args.inputs_json:
+            raise CommandError(
+                "--reuse-existing-analysis-dir cannot stage or rewrite manifest inputs."
+            )
+    else:
+        if args.reuse_local_git_ref:
+            raise CommandError("--reuse-local-git-ref requires --reuse-existing-analysis-dir.")
+        if args.reuse_local_git_commit is not None:
+            raise CommandError(
+                "--reuse-local-git-commit requires --reuse-existing-analysis-dir."
+            )
+    if args.reuse_local_git_commit is not None:
+        if not args.reuse_local_git_ref:
+            raise CommandError("--reuse-local-git-commit requires --reuse-local-git-ref.")
+        if re.fullmatch(r"[0-9a-f]{40}", args.reuse_local_git_commit) is None:
+            raise CommandError(
+                "--reuse-local-git-commit must be a lowercase 40-character commit SHA."
+            )
+    if args.pinned_source_test_override is not None:
+        args.pinned_source_test_override = args.pinned_source_test_override.strip()
+        if not args.pinned_source_test_override:
+            raise CommandError("--pinned-source-test-override requires a non-empty reason.")
+        if "\n" in args.pinned_source_test_override or "\r" in args.pinned_source_test_override:
+            raise CommandError("--pinned-source-test-override reason must be single-line.")
+        if not args.reuse_existing_analysis_dir:
+            raise CommandError(
+                "--pinned-source-test-override requires --reuse-existing-analysis-dir."
+            )
+        if not args.reuse_local_git_ref:
+            raise CommandError(
+                "--pinned-source-test-override requires --reuse-local-git-ref."
+            )
+        if args.reuse_local_git_commit is None:
+            raise CommandError(
+                "--pinned-source-test-override requires --reuse-local-git-commit."
+            )
+        if not args.dry_run:
+            raise CommandError("--pinned-source-test-override requires --dry-run.")
+        if (
+            args.export_destination_s3_uri
+            or args.export_trigger != "none"
+            or args.delete_on_export_success
+        ):
+            raise CommandError(
+                "--pinned-source-test-override cannot be combined with export or deletion."
+            )
     need_cmd("aws")
     need_cmd("pcluster")
 
     region = resolve_region(args.profile, args.region)
+    args.region = region
     cluster_name = resolve_cluster(args.profile, region, args.cluster)
+    try:
+        cost_context = resolve_cost_context(
+            cluster=cluster_name,
+            cluster_budget_name=args.cluster_budget_name,
+            legacy_project=args.project,
+            cost_center=args.cost_center,
+        )
+    except (CostCenterError, ValueError) as exc:
+        raise CommandError(str(exc)) from exc
+    if cost_context.legacy_project_used:
+        print(
+            "[WARN] --project is deprecated; use --cluster-budget-name.",
+            file=sys.stderr,
+        )
+    args.cluster_budget_name = cost_context.cluster_budget
+    args.cost_center = cost_context.cost_center
     analysis_id = validate_analysis_segment(args.analysis_id, field_name="analysis_id")
     executing_entity = validate_analysis_segment(
         args.executing_entity or cluster_name,
         field_name="executing_entity",
     )
-    source_path = analysis_source_path(
-        executing_entity=executing_entity,
-        analysis_id=analysis_id,
-        headnode=True,
-    )
+    from daylily_ec.results_operations import cluster_results_binding
+    binding = cluster_results_binding(cluster_name, region, args.profile)
+    storage = analysis_results_location(binding=binding, executing_entity=executing_entity, analysis_id=analysis_id)
+    source_path = storage["analysis_root"] + "/"
+    if binding and not args.analysis_lock:
+        raise CommandError("Mirrored controller launch requires the native capsule write lock.")
+    if binding and (args.replace_existing_analysis_dir or args.export_destination_s3_uri
+                    or args.export_trigger != "none" or args.delete_on_export_success):
+        raise CommandError("Mirrored analysis roots prohibit replacement and post-controller explicit exports.")
     if not args.session_name:
         args.session_name = analysis_id
     if args.export_destination_s3_uri:
         from daylily_ec.workflow.export_data import (
-            _create_session,
-            validate_export_destination_s3_uri,
-            validate_s3_destination_prefix_empty,
+            resolve_launch_export_destination_s3_uri,
         )
 
-        validate_export_destination_s3_uri(
+        args.export_destination_s3_uri = resolve_launch_export_destination_s3_uri(
             args.export_destination_s3_uri,
             source_path=source_path,
-        )
-        validate_s3_destination_prefix_empty(
-            _create_session(region, args.profile).client("s3"),
-            args.export_destination_s3_uri,
-            source_path=source_path,
+            cluster_name=cluster_name,
         )
     target = resolve_headnode_instance_id(cluster_name, region, profile=args.profile)
     wait_for_ssm_online(target.instance_id, region, profile=args.profile, timeout=120)
+    remote_user = resolve_remote_user(
+        target.instance_id,
+        region,
+        profile=args.profile,
+        as_user=args.remote_user,
+    )
     validate_headnode_readiness(
         target.instance_id,
         region,
         profile=args.profile,
-        timeout=120,
+        timeout=WORKFLOW_LAUNCH_TRANSPORT_TIMEOUT_SECONDS,
         comment="Validate DAY-EC headnode readiness before workflow launch",
+        remote_user=remote_user,
     )
 
-    run_context_content: Optional[str] = None
-    samples_content: Optional[str] = None
-    units_content: Optional[str] = None
-    if args.run_context_file:
-        if not args.input_staging:
-            raise CommandError("--run-context-file cannot be used with --no-input-staging.")
-        if args.stage_dir:
-            raise CommandError("--stage-dir cannot be used with --run-context-file.")
-        if args.samples_file or args.units_file:
-            raise CommandError(
-                "--run-context-file cannot be used with --samples-file or --units-file."
-            )
-        run_context_path = Path(args.run_context_file).expanduser()
-        if not run_context_path.is_file():
-            raise CommandError(f"Run context file not found: {run_context_path}")
-        run_context_content = run_context_path.read_text(encoding="utf-8")
-        stage_config = None
-    elif args.samples_file or args.units_file:
-        if not args.input_staging:
-            raise CommandError(
-                "--samples-file/--units-file cannot be used with --no-input-staging."
-            )
-        if args.stage_dir:
-            raise CommandError("--stage-dir cannot be used with --samples-file/--units-file.")
-        if not args.samples_file or not args.units_file:
-            raise CommandError("--samples-file and --units-file must be provided together.")
-        samples_path = Path(args.samples_file).expanduser()
-        units_path = Path(args.units_file).expanduser()
-        if not samples_path.is_file():
-            raise CommandError(f"Samples file not found: {samples_path}")
-        if not units_path.is_file():
-            raise CommandError(f"Units file not found: {units_path}")
-        samples_content = samples_path.read_text(encoding="utf-8")
-        units_content = units_path.read_text(encoding="utf-8")
-        stage_config = None
+    inputs_json_content: str | None = None
+    inputs_receipt: dict[str, object] | None = None
+    inputs = None
+    if args.inputs_json:
+        if args.input_contract != "analysis_inputs_json" or not args.input_staging:
+            raise CommandError("--inputs-json requires staged --input-contract analysis_inputs_json")
+        from daylily_ec.manifest_set import ManifestSetError, load_analysis_inputs, validation_receipt
+        try:
+            inputs = load_analysis_inputs(args.inputs_json)
+        except (ManifestSetError, OSError) as exc:
+            raise CommandError(str(exc)) from exc
+        inputs_json_content = inputs.path.read_text(encoding="utf-8")
+        inputs_receipt = validation_receipt(inputs)
+        recovery = inputs.provenance.get("artifact_recovery")
+        if recovery is not None:
+            if args.reuse_existing_analysis_dir or args.replace_existing_analysis_dir:
+                raise CommandError("artifact recovery requires a fresh, absent analysis capsule")
+            from daylily_ec.analysis_recovery import validate_recovery_source
+            validate_recovery_source(recovery, verify_source=False)
+    elif args.input_staging and args.input_contract == "analysis_inputs_json":
+        raise CommandError("analysis_inputs_json staging requires explicit --inputs-json")
     elif args.input_staging:
-        stage_config = discover_stage_config(
-            target.instance_id,
-            args.profile,
-            region,
-            args.stage_dir,
-            args.stage_base,
-        )
-    else:
-        if args.stage_dir:
-            raise CommandError("--stage-dir cannot be used with --no-input-staging.")
-        stage_config = None
+        raise CommandError("none input contract requires --no-input-staging")
 
+    if inputs is not None:
+        selected_genome = inputs.settings.get("genome_build")
+        if not isinstance(selected_genome, str) or not selected_genome.strip():
+            raise CommandError("controller analysis inputs require explicit settings.genome_build")
+        if args.genome is not None and args.genome != selected_genome:
+            raise CommandError("--genome must match settings.genome_build")
+        args.genome = selected_genome
+    elif not args.genome:
+        raise CommandError("preserved-capsule or utility launch requires explicit --genome")
+
+    producer_overrides = {
+        "--produce-rulegraph": args.produce_rulegraph,
+        "--produce-filegraph": args.produce_filegraph,
+        "--produce-dag": args.produce_dag,
+    }
     if args.dy_command:
-        dy_command = args.dy_command
+        try:
+            dy_command = normalize_dyr_preflight_options(
+                args.dy_command,
+                overrides=producer_overrides,
+            )
+        except DyrPreflightOptionsError as exc:
+            raise CommandError(str(exc)) from exc
     else:
         dy_command = build_default_command(
             target=args.target,
             genome=args.genome,
             jobs=args.jobs,
-            aligners=args.aligners.split(","),
-            dedupers=args.dedupers.split(","),
-            snv_callers=args.snv_callers.split(","),
-            sv_callers=[value for value in args.sv_callers.split(",") if value],
             containerized=not args.no_containerized,
             dry_run=args.dry_run,
             extra=args.snakemake_extra,
+            producer_overrides=producer_overrides,
+        )
+    tokens = shlex.split(dy_command)
+    if any(token in {"--config", "--configfile", "--configfiles"} or token.startswith(("--config=", "--configfile=", "--configfiles=")) for token in tokens):
+        raise CommandError("analysis settings must be in controller_analysis_units_inputs.json; separate config overrides are retired")
+    if args.input_contract == "analysis_inputs_json":
+        input_args = [i for i, token in enumerate(tokens) if token == "--inputs-json" or token.startswith("--inputs-json=")]
+        if not input_args:
+            dy_command += " --inputs-json config/controller_analysis_units_inputs.json"
+        elif len(input_args) != 1:
+            raise CommandError("managed launches require exactly one --inputs-json")
+        else:
+            index = input_args[0]
+            value = tokens[index].split("=", 1)[1] if "=" in tokens[index] else (tokens[index + 1] if index + 1 < len(tokens) else "")
+            if value != "config/controller_analysis_units_inputs.json":
+                raise CommandError("managed launches require --inputs-json config/controller_analysis_units_inputs.json")
+    dy_command = apply_workflow_execution_options(
+        dy_command,
+        dry_run=args.dry_run,
+        rerun_triggers=args.rerun_triggers,
+    )
+    cache_flag = "--release-results-cache-on-success"
+    release_results_cache = args.release_results_cache_on_success or cache_flag in shlex.split(dy_command)
+    if release_results_cache:
+        try:
+            tokens = literal_command_argv(dy_command)
+        except ContinuationError as exc:
+            raise CommandError(str(exc)) from exc
+        if binding is None or not args.analysis_lock:
+            raise CommandError("Results cache release requires a mirror-enabled cluster and the native analysis lock.")
+        if cache_flag not in tokens:
+            dy_command = f"{dy_command} {cache_flag}"
+    release_after_live = release_results_cache and not dy_command_has_dry_run_flag(dy_command)
+    if (
+        args.pinned_source_test_override is not None
+        and not dy_command_has_dry_run_flag(dy_command)
+    ):
+        raise CommandError(
+            "--pinned-source-test-override requires the effective --dy-command to include -n."
         )
 
-    project_arg = shlex.quote(args.project) if args.project else ""
+    cluster_budget_arg = shlex.quote(cost_context.cluster_budget)
+    cost_center_arg = shlex.quote(args.cost_center) if args.cost_center else ""
+    cost_context_sha256_arg = shlex.quote(cost_context.context_sha256)
+    cost_context_payload = shlex.quote(
+        json.dumps(cost_context.to_dict(), indent=2, sort_keys=True) + "\n"
+    )
+    cost_context_marker = json.dumps(cost_context.to_dict(), separators=(",", ":"), sort_keys=True)
+    pass_on_budget_exceeded_arg = "true" if args.pass_on_budget_exceeded else ""
     repository_literal = json.dumps(args.repository)
     dy_command_literal = shlex.quote(dy_command)
-    skip_check = "true" if args.skip_project_check else "false"
-    run_context_mode = run_context_content is not None
-    sample_config_mode = samples_content is not None or units_content is not None
-    run_context_mode_literal = "true" if run_context_mode else "false"
-    sample_config_mode_literal = "true" if sample_config_mode else "false"
+    skip_check = "true" if args.skip_cluster_budget_check else "false"
     input_staging_mode_literal = "true" if args.input_staging else "false"
     default_activation_literal = "true" if args.default_activation else "false"
-    bootstrap_test_config_literal = "true" if args.bootstrap_test_config else "false"
-    run_context_payload = shlex.quote(run_context_content or "")
-    samples_payload = shlex.quote(samples_content or "")
-    units_payload = shlex.quote(units_content or "")
+    analysis_lock_literal = "true" if args.analysis_lock else "false"
+    inputs_json_payload = shlex.quote(inputs_json_content or "")
+    inputs_receipt_payload = shlex.quote(json.dumps(inputs_receipt, indent=2, sort_keys=True) + "\n" if inputs_receipt else "")
     export_destination_literal = shlex.quote(args.export_destination_s3_uri or "")
     delete_on_export_success = "true" if args.delete_on_export_success else "false"
     replace_existing_analysis_dir = "true" if args.replace_existing_analysis_dir else "false"
-    if stage_config is None:
-        stage_samples_path = ""
-        stage_units_path = ""
-    else:
-        stage_samples_path = stage_config.samples_path
-        stage_units_path = stage_config.units_path
-    write_status_python = shlex.quote(
-        "import json, os, pathlib; "
-        "path = pathlib.Path(os.environ['DAYLILY_STATUS_FILE']); "
-        "exit_code_raw = os.environ.get('DAYLILY_STATUS_EXIT_CODE', ''); "
-        "exit_code = None if exit_code_raw in ('', '__PENDING__') else "
-        "(int(exit_code_raw) if exit_code_raw.lstrip('-').isdigit() else exit_code_raw); "
-        "payload = dict("
-        "session_name=os.environ['DAYLILY_STATUS_SESSION'], "
-        "repo_path=os.environ['DAYLILY_STATUS_REPO_PATH'], "
-        "started_at=os.environ.get('DAYLILY_STATUS_STARTED_AT') or None, "
-        "completed_at=os.environ.get('DAYLILY_STATUS_COMPLETED_AT') or None, "
-        "exit_code=exit_code, "
-        "command=os.environ['DAYLILY_STATUS_COMMAND']); "
-        "path.parent.mkdir(parents=True, exist_ok=True); "
-        "path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
+    reuse_existing_analysis_dir = "true" if args.reuse_existing_analysis_dir else "false"
+    reuse_local_git_ref = "true" if args.reuse_local_git_ref else "false"
+    reuse_local_git_commit = args.reuse_local_git_commit or ""
+    pinned_source_test_override = args.pinned_source_test_override or ""
+    dry_run_mode = "true" if args.dry_run else "false"
+    continuation_mode = "true" if is_continuation else "false"
+    dry_proof_mode = "true" if (
+        args.dry_run and (args.input_contract in {"analysis_inputs_json"} or args.revalidate_from_dry_attempt)
+        and args.analysis_lock and not args.pinned_source_test_override
+        and args.export_trigger == "none"
+    ) else "false"
+    # A reused HUOMR2P capsule may have staged its explicit JSON on a previous
+    # attempt that stopped at budget admission, before DayOA materialized it.
+    freeze_reused_graph_inputs = (
+        dry_proof_mode == "true" and args.reuse_existing_analysis_dir
+        and args.input_contract == "analysis_inputs_json" and not args.input_staging
+        and not args.revalidate_from_dry_attempt and "produce_huomr2p_core" in tokens
     )
-    run_context_projection_python = shlex.quote(BCL_RUN_CONTEXT_PROJECTION_SCRIPT)
-    bclconvert_profile_patch_python = shlex.quote(BCLCONVERT_PROFILE_PATCH_SCRIPT)
+    source_inputs = ({"config/controller_analysis_units_inputs.json": inputs.sha256} if inputs is not None else {})
+    target_identity = {"profile": args.profile, "region": region, "cluster": cluster_name,
+                       "headnode_instance_id": target.instance_id}
+    if binding:
+        target_identity.update(storage)
+    continuation_request = {
+        "dyec_version": versioning.get_version(),
+        "dyec_strict": strict_version_checks(),
+        "continuation_module_sha256": hashlib.sha256(
+            Path(__file__).resolve().parents[1].joinpath("workflow_continuation.py").read_bytes()
+        ).hexdigest(),
+        "target": target_identity, "analysis_id": analysis_id, "executing_entity": executing_entity,
+        "dayoa_tag": args.git_tag, "dayoa_commit": reuse_local_git_commit or None,
+        "session_name": args.session_name,
+        "run_dir": f"/home/{remote_user}/daylily-runs/{args.session_name}",
+        "dy_command": dy_command, "input_contract": args.input_contract,
+        "source_inputs": source_inputs,
+        "input_materialization": "dayoa.settings_materialization.v1" if inputs is not None else None,
+        "launch_settings": {
+            "repository": args.repository, "default_activation": args.default_activation,
+            "genome": args.genome, "day_profile": args.day_profile,
+            "containerized": not args.no_containerized,
+            "skip_cluster_budget_check": args.skip_cluster_budget_check,
+            "pass_on_budget_exceeded": args.pass_on_budget_exceeded,
+            "cost_context": cost_context.to_dict(),
+        },
+        "revalidate_from_dry_attempt": args.revalidate_from_dry_attempt,
+        "continuation_id": args.continuation_id,
+        "dry_attempt_id": args.continue_from_dry_attempt,
+        "dry_proof_sha256": args.expect_dry_proof_sha256,
+    }
+    if binding:
+        continuation_request["launch_settings"].update(
+            results_binding=binding, release_results_cache_on_success=release_results_cache)
+    continuation_request_literal = shlex.quote(json.dumps(continuation_request, sort_keys=True))
+    target_identity_marker = shlex.quote("__DYEC_WORKFLOW_TARGET__=" + json.dumps(target_identity, sort_keys=True))
+    write_controller_target_python = shlex.quote(
+        "import json, os, pathlib; "
+        "path = pathlib.Path(os.environ['DAYLILY_CONTROLLER_TARGET_FILE']); "
+        "payload = dict("
+        f"schema_version={CONTROLLER_TARGET_SCHEMA_VERSION!r}, "
+        "controller_id=os.environ['DAYLILY_TMUX_SESSION'], "
+        "pid=int(os.environ['DAYLILY_CONTROLLER_PID']), "
+        "cwd=os.environ['DAYLILY_REPO_PATH'], "
+        "log_path=os.environ['DAYLILY_CONTROLLER_LOG_PATH'], "
+        "dag_path=os.environ['DAYLILY_CONTROLLER_DAG_PATH'], "
+        "analysis_root=str(pathlib.PurePosixPath(os.environ['DAYLILY_REPO_PATH']).parent), "
+        "status_attempt_id=os.environ['DAYLILY_STATUS_ATTEMPT_ID']); "
+        "temporary = path.with_name(path.name + '.tmp'); "
+        "temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', "
+        "encoding='utf-8'); "
+        "os.replace(temporary, path)"
+    )
+    redirect_controller_log = 'exec >> "$CONTROLLER_LOG_PATH" 2>&1'
+    finish_controller_log = 'echo "[INFO] Workflow exited with status $workflow_status"'
+    before_release = ""
+    after_unlock = finish_controller_log
+    if binding:
+        redirect_controller_log = "exec {controller_stdout}>&1 {controller_stderr}>&2\n" + redirect_controller_log
+        before_release = finish_controller_log + """
+exec 1>&"$controller_stdout" 2>&"$controller_stderr"
+exec {controller_stdout}>&- {controller_stderr}>&-
+"""
+        after_unlock = ""
     pipeline_script = f"""
-set -euo pipefail
-if [[ "$(id -un)" != "ubuntu" ]]; then
+set +e +u
+set +o pipefail 2>/dev/null || true
+REMOTE_USER={shlex.quote(remote_user)}
+if [[ "$(id -un)" != "$REMOTE_USER" ]]; then
   echo "__DAYLILY_ERROR__=wrong_user"
   exit 6
 	fi
+	dayec_conda_profile="$HOME/miniconda3/etc/profile.d/conda.sh"
+	if [[ ! -f "$dayec_conda_profile" ]]; then
+	  echo "__DAYLILY_ERROR__=missing_dayec_conda_profile"
+	  exit 10
+	fi
+	set +u
+	. "$dayec_conda_profile"
+	conda activate DAY-EC
+	set -u
+	if [[ "${{CONDA_DEFAULT_ENV:-}}" != "DAY-EC" ]]; then
+	  echo "__DAYLILY_ERROR__=dayec_activation_failed"
+	  exit 10
+	fi
+	python3 -c 'import yaml'
 	SESSION_NAME={shlex.quote(args.session_name)}
 	ANALYSIS_ID={shlex.quote(analysis_id)}
 	EXECUTING_ENTITY={shlex.quote(executing_entity)}
-	RUN_CONTEXT_MODE={run_context_mode_literal}
-	SAMPLE_CONFIG_MODE={sample_config_mode_literal}
+	INPUT_CONTRACT={shlex.quote(args.input_contract)}
 	INPUT_STAGING_MODE={input_staging_mode_literal}
 	DEFAULT_ACTIVATION={default_activation_literal}
-	BOOTSTRAP_TEST_CONFIG={bootstrap_test_config_literal}
-	RUN_CONTEXT_PAYLOAD={run_context_payload}
-	SAMPLES_PAYLOAD={samples_payload}
-	UNITS_PAYLOAD={units_payload}
-	STAGE_SAMPLES={shlex.quote(stage_samples_path)}
-	STAGE_UNITS={shlex.quote(stage_units_path)}
-	PROJECT_VALUE={project_arg if project_arg else ""}
-	SKIP_PROJECT_CHECK={skip_check}
+	ANALYSIS_LOCK_MODE={analysis_lock_literal}
+	EXPLICIT_AGENT_ID={shlex.quote(args.agent_id or '')}
+	INPUTS_JSON_PAYLOAD={inputs_json_payload}
+	INPUTS_RECEIPT_PAYLOAD={inputs_receipt_payload}
+	CLUSTER_BUDGET_VALUE={cluster_budget_arg}
+	COST_CENTER_VALUE={cost_center_arg if cost_center_arg else ""}
+	COST_CONTEXT_SHA256={cost_context_sha256_arg}
+	COST_CONTEXT_PAYLOAD={cost_context_payload}
+	DAY_PASS_ON_BUDGET_EXCEEDED_VALUE={pass_on_budget_exceeded_arg}
+	SKIP_CLUSTER_BUDGET_CHECK={skip_check}
 	DY_COMMAND={dy_command_literal}
 	EXPORT_DESTINATION_S3_URI={export_destination_literal}
 	EXPORT_TRIGGER={shlex.quote(args.export_trigger)}
 	DELETE_ON_EXPORT_SUCCESS={delete_on_export_success}
 	REPLACE_EXISTING_ANALYSIS_DIR={replace_existing_analysis_dir}
-	ARTIFACT_REGISTRATION_COMMAND_ID={shlex.quote(args.artifact_registration_command_id)}
-	DEWEY_URL={shlex.quote(args.dewey_url)}
-	DEWEY_TOKEN_ENV={shlex.quote(args.dewey_token_env)}
-	DEWEY_ANALYSIS_DIR_EXTERNAL_OBJECT_ID={shlex.quote(args.dewey_analysis_dir_external_object_id)}
-	DEWEY_RUN_ARTIFACT_EUID={shlex.quote(args.dewey_run_artifact_euid)}
-	DEWEY_URSA_ANALYSIS_EUID={shlex.quote(args.dewey_ursa_analysis_euid)}
-STATUS_FILE="${{DAYLILY_RUN_DIR}}/status.json"
+	REUSE_EXISTING_ANALYSIS_DIR={reuse_existing_analysis_dir}
+	REUSE_LOCAL_GIT_REF={reuse_local_git_ref}
+	REUSE_LOCAL_GIT_COMMIT={shlex.quote(reuse_local_git_commit)}
+	PINNED_SOURCE_TEST_OVERRIDE={shlex.quote(pinned_source_test_override)}
+	DRY_RUN_MODE={dry_run_mode}
+	CONTINUATION_MODE={continuation_mode}
+	DRY_PROOF_MODE={dry_proof_mode}
+	CONTINUATION_REQUEST={continuation_request_literal}
+	DYEC_CONTROLLER_PYTHON="$CONDA_PREFIX/bin/python"
+	DAYOA_GIT_REF={shlex.quote(args.git_tag)}
+	REPO_KEY={shlex.quote(args.repository)}
+STATUS_FILE="${{DAYLILY_REPO_PATH}}/status.json"
+STATUS_HELPER="${{DAYLILY_REPO_PATH}}/bin/util/analysis_status.py"
 TMUX_LOG="${{DAYLILY_TMUX_LOG}}"
+CONTROLLER_TARGET_FILE="${{DAYLILY_CONTROLLER_TARGET_FILE}}"
+CONTROLLER_LOG_PATH="${{DAYLILY_CONTROLLER_LOG_PATH}}"
+CONTROLLER_DAG_PATH="${{DAYLILY_CONTROLLER_DAG_PATH}}"
+STATUS_ATTEMPT_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+if [[ -z "$STATUS_ATTEMPT_ID" ]]; then
+  echo "[ERROR] Could not generate execution-status attempt ID."
+  exit 25
+fi
+if [[ "$DRY_RUN_MODE" == "true" ]]; then
+  STATUS_MODE=dry_run
+else
+  STATUS_MODE=live
+fi
 
-write_status() {{
-  python3 -c {write_status_python}
+status_v2() {{
+  local action="$1"
+  shift
+  if [[ ! -f "$STATUS_HELPER" ]]; then
+    echo "[ERROR] DayOA execution-status v2 helper is missing: $STATUS_HELPER"
+    return 25
+  fi
+  python3 "$STATUS_HELPER" "$action" \
+    --status-path "$STATUS_FILE" \
+    --repo-path "$repo_path" \
+    --analysis-root "$clone_root" \
+    --attempt-id "$STATUS_ATTEMPT_ID" \
+    --quiet \
+    "$@"
 }}
 
 export DAYLILY_STATUS_FILE="$STATUS_FILE"
-export DAYLILY_STATUS_SESSION="$SESSION_NAME"
-export DAYLILY_STATUS_REPO_PATH="${{DAYLILY_REPO_PATH}}"
-export DAYLILY_STATUS_COMMAND="$DY_COMMAND"
-export DAYLILY_STATUS_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-export DAYLILY_STATUS_COMPLETED_AT=""
-export DAYLILY_STATUS_EXIT_CODE="__PENDING__"
-write_status
+export DAYLILY_STATUS_ATTEMPT_ID="$STATUS_ATTEMPT_ID"
+export DAYLILY_CONTROLLER_PID="$BASHPID"
+if [[ -n "$PINNED_SOURCE_TEST_OVERRIDE" ]]; then
+  if [[ "$REUSE_EXISTING_ANALYSIS_DIR" != "true" \
+    || "$REUSE_LOCAL_GIT_REF" != "true" \
+    || -z "$REUSE_LOCAL_GIT_COMMIT" \
+    || "$INPUT_CONTRACT" != "none" \
+    || "$INPUT_STAGING_MODE" != "false" \
+    || "$DRY_RUN_MODE" != "true" \
+    || "$EXPORT_TRIGGER" != "none" \
+    || -n "$EXPORT_DESTINATION_S3_URI" \
+    || "$DELETE_ON_EXPORT_SUCCESS" != "false" ]]; then
+    echo "[ERROR] Pinned-source test override runtime contract is invalid."
+    exit 25
+  fi
+fi
+runtime_tmp_name="${{SESSION_NAME//[^A-Za-z0-9_-]/_}}"
+if [[ -z "$runtime_tmp_name" ]]; then
+  echo "__DAYLILY_ERROR__=invalid_runtime_tmp_name"
+  exit 8
+fi
+export DAYOA_RUNTIME_TMPDIR="${{DAYOA_RUNTIME_TMPDIR:-/tmp/dayoa-conda-tmp-$runtime_tmp_name}}"
+mkdir -p "$DAYOA_RUNTIME_TMPDIR" \
+  "$DAYOA_RUNTIME_TMPDIR/pip-cache" \
+  "$DAYOA_RUNTIME_TMPDIR/xdg-cache" \
+  "$DAYOA_RUNTIME_TMPDIR/pip-build-tracker"
+export TMPDIR="$DAYOA_RUNTIME_TMPDIR"
+export TMP="$DAYOA_RUNTIME_TMPDIR"
+export TEMP="$DAYOA_RUNTIME_TMPDIR"
+export PIP_CACHE_DIR="${{PIP_CACHE_DIR:-$DAYOA_RUNTIME_TMPDIR/pip-cache}}"
+export XDG_CACHE_HOME="${{XDG_CACHE_HOME:-$DAYOA_RUNTIME_TMPDIR/xdg-cache}}"
+export PIP_BUILD_TRACKER="${{PIP_BUILD_TRACKER:-$DAYOA_RUNTIME_TMPDIR/pip-build-tracker}}"
+if [[ -n "$EXPLICIT_AGENT_ID" ]]; then
+  export DAYOA_AGENT_ID="$EXPLICIT_AGENT_ID"
+else
+  export DAYOA_AGENT_ID="${{DAYOA_AGENT_ID:-dyec-workflow-$runtime_tmp_name}}"
+fi
+if [[ -z "$EXPLICIT_AGENT_ID" && ( "$CONTINUATION_MODE" == "true" || "$DRY_PROOF_MODE" == "true" ) ]]; then
+  export DAYOA_AGENT_ID="dyec-workflow-$runtime_tmp_name-$STATUS_ATTEMPT_ID"
+fi
+export DAYOA_EXECUTING_ENTITY="$EXECUTING_ENTITY"
+export DAYOA_AGENT_KIND="${{DAYOA_AGENT_KIND:-dyec-cli}}"
+export DAYOA_HUMAN_REQUESTOR="${{DAYOA_HUMAN_REQUESTOR:-${{USER:-ubuntu}}}}"
+export DAYOA_TMUX_SESSION="${{DAYLILY_TMUX_SESSION}}"
+export DAYOA_LEDGER_PATH="${{DAYOA_LEDGER_PATH:-${{DAYLILY_RUN_DIR}}/workflow-launch-ledger.md}}"
+analysis_lock_acquired=0
+status_attempt_created=0
+release_analysis_lock_on_exit() {{
+  local status="$1"
+  if [[ "$analysis_lock_acquired" == "1" ]]; then
+    set +e
+    dyec analysis lock release \
+      --analysis-root "$clone_root" \
+      --human-requestor "$DAYOA_HUMAN_REQUESTOR" \
+      --note "dyec workflow launch finished rc=${{status}}" >/dev/null
+    local release_status=$?
+    set -e
+    if [[ "$release_status" != "0" ]]; then
+      echo "[WARN] Failed to release analysis lock for $clone_root after rc=${{status}}"
+    fi
+  fi
+}}
 
-trap 'status=$?; if [[ "${{DAYLILY_STATUS_FINALIZED:-0}}" != "1" ]]; then export DAYLILY_STATUS_COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; export DAYLILY_STATUS_EXIT_CODE="$status"; write_status; fi' EXIT
+finalize_status_attempt_on_exit() {{
+  local status="$1"
+  if [[ "$status_attempt_created" == "1" && "${{DAYLILY_STATUS_FINALIZED:-0}}" != "1" ]]; then
+    if ! status_v2 finish-controller --exit-code "$status"; then
+      echo "[ERROR] Failed to finalize clone-resident controller status (rc=$status)."
+    fi
+  fi
+}}
+
+{controller_helper_cleanup_shell()}
+trap 'controller_exit_cleanup "$?"' EXIT
 
 clone_root="$(dirname "${{DAYLILY_REPO_PATH}}")"
 repo_path="${{DAYLILY_REPO_PATH}}"
 mkdir -p "$(dirname "$clone_root")"
+if [[ "$REUSE_EXISTING_ANALYSIS_DIR" == "true" ]]; then
+  if [[ ! -d "$clone_root" || ! -d "$repo_path" ]]; then
+    echo "__DAYLILY_ERROR__=existing_analysis_dir_missing"
+    exit 8
+  fi
+else
+  mkdir -p "$clone_root"
+fi
+if [[ "$ANALYSIS_LOCK_MODE" == "true" ]]; then
+  if ! command -v dyec >/dev/null 2>&1; then
+    echo "[ERROR] dyec CLI is required on the headnode for analysis-root locking. Run dyec headnode configure, then retry."
+    exit 66
+  fi
+  dyec analysis visit \
+    --analysis-root "$clone_root" \
+    --mode write \
+    --intent "dyec workflow launch $SESSION_NAME" \
+    --human-requestor "$DAYOA_HUMAN_REQUESTOR" \
+    --note "controller tmux $DAYLILY_TMUX_SESSION" >/dev/null
+  if ! dyec analysis lock acquire \
+    --analysis-root "$clone_root" \
+    --operation write \
+    --intent "dyec workflow launch $SESSION_NAME" \
+    --human-requestor "$DAYOA_HUMAN_REQUESTOR" \
+    --command-summary "$DY_COMMAND" \
+    --operation-scope "workflow-launch:$SESSION_NAME" >/dev/null; then
+    echo "__DAYLILY_ERROR__=analysis_write_lock_not_acquired"
+    exit 28
+  fi
+  analysis_lock_acquired=1
+  export DAYOA_ANALYSIS_LOCK_LIFECYCLE="parent-controller-v1"
+fi
+if [[ "$CONTINUATION_MODE" == "true" ]]; then
+  if ! "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation validate \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST"; then
+    exit 28
+  fi
+fi
 
 remove_run_dir_projection_links() {{
   local links_dir="$repo_path/config/run_dir_links"
@@ -877,824 +1445,162 @@ remove_run_dir_projection_links() {{
   rmdir "$links_dir"
 }}
 
-day-clone \
-  --destination "$ANALYSIS_ID" \
-  --executing-entity "$EXECUTING_ENTITY" \
-  --repository {shlex.quote(args.repository)} \
-  --git-tag {shlex.quote(args.git_tag)}
-	cd "$repo_path"
-	mkdir -p config
-
-extract_runtime_config_path() {{
-  local key="$1"
-  python3 - "$key" "$DY_COMMAND" <<'PYCONFIGPATH'
-import shlex
-import sys
-
-key = sys.argv[1]
-command = sys.argv[2]
-try:
-    args = shlex.split(command)
-except ValueError as exc:
-    print(f"[ERROR] Could not parse DY_COMMAND for runtime config: {{exc}}", file=sys.stderr)
-    raise SystemExit(2)
-
-for index, arg in enumerate(args):
-    if arg != "--config":
-        continue
-    for item in args[index + 1:]:
-        if item.startswith("-"):
-            break
-        if "=" not in item:
-            continue
-        name, value = item.split("=", 1)
-        if name == key:
-            print(value)
-            raise SystemExit(0)
-raise SystemExit(0)
-PYCONFIGPATH
-}}
-
-materialize_runtime_table() {{
-  local key="$1"
-  local target="$2"
-  local source_path
-  source_path="$(extract_runtime_config_path "$key")"
-  if [[ -z "$source_path" ]]; then
-    return 0
+if [[ "$REUSE_EXISTING_ANALYSIS_DIR" == "true" ]]; then
+  if ! git -C "$repo_path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "__DAYLILY_ERROR__=existing_analysis_repo_invalid"
+    exit 8
   fi
-  if [[ ! -f "$source_path" ]]; then
-    echo "[ERROR] Runtime config $key points to missing file: $source_path"
-    exit 12
+  if [[ -n "$(git -C "$repo_path" status --porcelain --untracked-files=no)" \
+    && -z "$PINNED_SOURCE_TEST_OVERRIDE" ]]; then
+    echo "__DAYLILY_ERROR__=existing_analysis_repo_dirty"
+    exit 8
   fi
-  cp -- "$source_path" "$target"
-}}
-
-bootstrap_test_config() {{
-  local samples_source=".test_data/data/0.01xwgs_HG002_hg38.samples.tsv"
-  local units_source=".test_data/data/0.01xwgs_HG002_hg38.units.tsv"
-  if [[ ! -f "$samples_source" ]]; then
-    echo "[ERROR] Missing DayOA test samples table: $samples_source"
-    exit 12
+  if [[ "$REUSE_LOCAL_GIT_REF" == "true" ]]; then
+    if [[ -n "$REUSE_LOCAL_GIT_COMMIT" ]]; then
+      expected_commit="$(git -C "$repo_path" rev-parse --verify "$REUSE_LOCAL_GIT_COMMIT^{{commit}}" 2>/dev/null)" || {{
+        echo "__DAYLILY_ERROR__=existing_analysis_local_commit_missing"
+        exit 8
+      }}
+      if [[ "$expected_commit" != "$REUSE_LOCAL_GIT_COMMIT" ]]; then
+        echo "__DAYLILY_ERROR__=existing_analysis_local_commit_mismatch"
+        exit 8
+      fi
+    else
+      expected_commit="$(git -C "$repo_path" rev-parse --verify "$DAYOA_GIT_REF^{{commit}}" 2>/dev/null)" || {{
+        echo "__DAYLILY_ERROR__=existing_analysis_local_ref_missing"
+        exit 8
+      }}
+    fi
+  else
+    if ! day-clone --repository "$REPO_KEY" --git-tag "$DAYOA_GIT_REF" --fetch-existing "$repo_path"; then
+      echo "__DAYLILY_ERROR__=existing_analysis_ref_fetch_failed"
+      exit 8
+    fi
+    expected_commit="$(git -C "$repo_path" rev-parse --verify "FETCH_HEAD^{{commit}}" 2>/dev/null)" || {{
+      echo "__DAYLILY_ERROR__=existing_analysis_ref_missing"
+      exit 8
+    }}
   fi
-  if [[ ! -f "$units_source" ]]; then
-    echo "[ERROR] Missing DayOA test units table: $units_source"
-    exit 12
+  if [[ -n "$PINNED_SOURCE_TEST_OVERRIDE" || "$CONTINUATION_MODE" == "true" ]]; then
+    actual_commit="$(git -C "$repo_path" rev-parse HEAD)" || {{
+      echo "__DAYLILY_ERROR__=existing_analysis_ref_checkout_mismatch"
+      exit 8
+    }}
+  else
+    if ! git -C "$repo_path" checkout --detach "$expected_commit"; then
+      echo "__DAYLILY_ERROR__=existing_analysis_ref_checkout_mismatch"
+      exit 8
+    fi
+    actual_commit="$(git -C "$repo_path" rev-parse HEAD)"
   fi
-  cp -- "$samples_source" config/samples.tsv
-  cp -- "$units_source" config/units.tsv
-  echo "[INFO] Bootstrapped DayOA test samples and units tables."
-}}
-
-bclconvert_runtime_tables_requested() {{
-  case "$DY_COMMAND" in
-    *produce_bclconvert_fastqs*|*produce_bclconvert_fastqs_and_metrics*|*produce_illumina_run_qc_and_bclconvert*|*run_bclconvert*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-generate_bclconvert_runtime_tables() {{
-  python3 - <<'PYBCLTABLES'
-import csv
-from pathlib import Path
-
-runs_path = Path("config/runs.tsv")
-if not runs_path.is_file():
-    raise SystemExit("[ERROR] BCL Convert bootstrap requires config/runs.tsv")
-
-with runs_path.open(newline="", encoding="utf-8-sig") as handle:
-    runs = list(csv.DictReader(handle, delimiter="\t"))
-
-run_row = next((row for row in runs if str(row.get("PLATFORM", "")).upper() == "ILMN"), None)
-if run_row is None:
-    raise SystemExit("[ERROR] BCL Convert bootstrap requires an ILMN run row in config/runs.tsv")
-
-run_id = str(run_row.get("RUNID", "")).strip()
-sample_sheet = Path(str(run_row.get("SAMPLE_SHEET", "")).strip())
-if not run_id:
-    raise SystemExit("[ERROR] BCL Convert bootstrap ILMN run row is missing RUNID")
-if not sample_sheet.is_file():
-    raise SystemExit(f"[ERROR] BCL Convert sample sheet not found: {{sample_sheet}}")
-
-sample_ids = []
-in_data = False
-header = None
-sample_index = None
-with sample_sheet.open(encoding="utf-8-sig") as handle:
-    for raw_line in handle:
-        line = raw_line.rstrip("\\r\\n")
-        stripped = line.strip()
-        if stripped == "[BCLConvert_Data]":
-            in_data = True
-            header = None
-            sample_index = None
-            continue
-        if in_data and stripped.startswith("[") and stripped.endswith("]"):
-            break
-        if not in_data or not stripped:
-            continue
-        fields = [field.strip() for field in line.split(",")]
-        if header is None:
-            header = fields
-            try:
-                sample_index = header.index("Sample_ID")
-            except ValueError as exc:
-                raise SystemExit("[ERROR] BCLConvert_Data is missing Sample_ID") from exc
-            continue
-        if sample_index is None or sample_index >= len(fields):
-            continue
-        sample_id = fields[sample_index].strip()
-        if sample_id:
-            sample_ids.append(sample_id)
-
-deduped_sample_ids = list(dict.fromkeys(sample_ids))
-if not deduped_sample_ids:
-    raise SystemExit(f"[ERROR] No Sample_ID rows found in {{sample_sheet}}")
-
-samples_header = [
-    "SAMPLEID",
-    "SAMPLESOURCE",
-    "SAMPLECLASS",
-    "BIOLOGICAL_SEX",
-    "CONCORDANCE_CONTROL_PATH",
-    "IS_POSITIVE_CONTROL",
-    "IS_NEGATIVE_CONTROL",
-    "SAMPLE_TYPE",
-    "TUM_NRM_SAMPLEID_MATCH",
-    "EXTERNAL_SAMPLE_ID",
-    "N_X",
-    "N_Y",
-    "TRUTH_DATA_DIR",
-]
-with Path("config/samples.tsv").open("w", newline="", encoding="utf-8") as handle:
-    writer = csv.writer(handle, delimiter="\t", lineterminator="\\n")
-    writer.writerow(samples_header)
-    for sample_id in deduped_sample_ids:
-        is_negative = str(sample_id).upper() in {{"NTC", "NEGATIVE_CONTROL"}}
-        writer.writerow(
-            [
-                sample_id,
-                "control" if is_negative else "blood",
-                "control" if is_negative else "research",
-                "unknown",
-                "na",
-                "false",
-                "true" if is_negative else "false",
-                "control" if is_negative else "blood",
-                "na",
-                sample_id,
-                "na",
-                "na",
-                "na",
-            ]
-        )
-
-units_path = Path("config/units.tsv")
-if units_path.exists():
-    units_path.unlink()
-
-print(
-    f"[INFO] Wrote BCL Convert bootstrap samples for {{len(deduped_sample_ids)}} samples from {{sample_sheet}}; units table left absent for DayOA bootstrap"
-)
-PYBCLTABLES
-}}
-
-project_run_context_mounts() {{
-  python3 -c {run_context_projection_python}
-}}
-
-patch_bclconvert_profile_config() {{
-  python3 -c {bclconvert_profile_patch_python}
-}}
-
-patch_bclconvert_lane_split() {{
-  python3 - <<'PYNATIVEBCL'
-from pathlib import Path
-
-rule_path = Path("workflow/rules/bclconvert.smk")
-if not rule_path.is_file():
-    raise SystemExit(f"[ERROR] BCL Convert rule file is missing: {{rule_path}}")
-
-text = rule_path.read_text(encoding="utf-8")
-required_markers = [
-    "DAYOA_BCLCONVERT_LANE_SPLIT = True",
-    "BCL_MERGE_LANE_FASTQS",
-    "BCL_FASTQ_LIST_INPUT_FILES",
-    "run_bclconvert_lane_fastqs_ready",
-    "rule run_bclconvert_lane:",
-    "workflow/scripts/run_bclconvert_lane.sh",
-    "workflow/scripts/merge_bclconvert_lanes.py",
-]
-required_files = [
-    "workflow/scripts/run_bclconvert_lane.sh",
-    "workflow/scripts/prepare_bclconvert_lane_samplesheet.py",
-    "workflow/scripts/merge_bclconvert_lanes.py",
-]
-missing_markers = [marker for marker in required_markers if marker not in text]
-missing_files = [path for path in required_files if not Path(path).is_file()]
-if missing_markers or missing_files:
-    details = []
-    if missing_markers:
-        details.append("missing rule markers: " + ", ".join(missing_markers))
-    if missing_files:
-        details.append("missing files: " + ", ".join(missing_files))
-    raise SystemExit(
-        "[ERROR] DayOA BCL Convert rules do not expose native lane-split support; "
-        "use a DayOA release with native mounted-run BCL Convert. "
-        + "; ".join(details)
-    )
-print("[INFO] DayOA native BCL Convert lane-split rules detected; no DYEC runtime rule patch applied.")
-PYNATIVEBCL
-}}
-
-ultima_run_qc_config_requested() {{
-  case "$DY_COMMAND" in
-    *produce_ultima_run_qc*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-append_ultima_run_qc_config() {{
-  local extra_config
-  extra_config="$(python3 - <<'PYULTIMACFG'
-import csv
+  if [[ "$actual_commit" != "$expected_commit" ]]; then
+    echo "__DAYLILY_ERROR__=existing_analysis_ref_checkout_mismatch"
+    exit 8
+  fi
+  echo "__DAYLILY_REUSED_ANALYSIS_DIR__=$clone_root"
+  echo "__DAYLILY_GIT_REF__=$DAYOA_GIT_REF"
+  echo "__DAYLILY_GIT_COMMIT__=$actual_commit"
+else
+  if ! day-clone \
+    --destination "$ANALYSIS_ID" \
+    --executing-entity "$EXECUTING_ENTITY" \
+    --repository {shlex.quote(args.repository)} \
+    --git-tag {shlex.quote(args.git_tag)}; then
+    echo "__DAYLILY_ERROR__=analysis_clone_failed"
+    exit 8
+  fi
+fi
+mkdir -p "$clone_root/bin"
+if [[ -n "${{BASH_SOURCE[0]:-}}" && -f "${{BASH_SOURCE[0]}}" ]]; then
+  cp "${{BASH_SOURCE[0]}}" "$clone_root/bin/dyec-controller-launch.sh"
+  chmod 0700 "$clone_root/bin/dyec-controller-launch.sh"
+fi
+cd "$repo_path"
+export DAYLILY_STATUS_REPO_PATH="$repo_path"
+export DAYLILY_STATUS_ANALYSIS_ROOT="$clone_root"
+export DAYLILY_STATUS_MODE="$STATUS_MODE"
+cost_context_path="$repo_path/.dyec/cost-context.json"
+mkdir -p "$(dirname "$cost_context_path")"
+if ! python3 - "$cost_context_path" "$REUSE_EXISTING_ANALYSIS_DIR" "$COST_CONTEXT_PAYLOAD" <<'PYCOSTCONTEXT'
 import json
-import shlex
-import subprocess
+import os
 import sys
 from pathlib import Path
 
-runs_path = Path("config/runs.tsv")
-if not runs_path.is_file():
-    raise SystemExit("[ERROR] Ultima run QC requires config/runs.tsv")
-
-with runs_path.open(newline="", encoding="utf-8-sig") as handle:
-    runs = list(csv.DictReader(handle, delimiter="\t"))
-
-run_row = next((row for row in runs if str(row.get("PLATFORM", "")).upper() == "ULTIMA"), None)
-if run_row is None:
-    raise SystemExit("[ERROR] Ultima run QC requires a ULTIMA run row in config/runs.tsv")
-
-source_s3_uri = str(run_row.get("SOURCE_S3_URI", "")).strip()
-if not source_s3_uri.startswith("s3://"):
-    raise SystemExit("[ERROR] Ultima run QC requires SOURCE_S3_URI in config/runs.tsv")
-metrics_path = str(run_row.get("METRICS_PATH", "")).strip()
-metrics_s3_uri = str(run_row.get("METRICS_S3_URI", "")).strip()
-if metrics_s3_uri:
-    if not metrics_s3_uri.startswith("s3://"):
-        raise SystemExit("[ERROR] Ultima run QC METRICS_S3_URI must be an s3:// URI")
-    metrics_path = "config/ultima_run_qc_metrics.csv"
+path = Path(sys.argv[1])
+reuse = sys.argv[2] == "true"
+expected = json.loads(sys.argv[3])
+if set(expected) != {{
+    "schema_version",
+    "cluster",
+    "cluster_budget",
+    "cost_center",
+    "context_sha256",
+}}:
+    raise SystemExit("[ERROR] requested cost context has unexpected fields")
+if reuse:
+    if not path.is_file():
+        raise SystemExit("[ERROR] existing analysis is missing .dyec/cost-context.json")
     try:
-        subprocess.run(
-            ["aws", "s3", "cp", metrics_s3_uri, metrics_path],
-            check=True,
-            stdout=sys.stderr,
-            stderr=sys.stderr,
-        )
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit(
-            f"[ERROR] Failed to copy Ultima run QC METRICS_S3_URI: {{exc.returncode}}"
-        ) from exc
-if not metrics_path:
-    raise SystemExit(
-        "[ERROR] Ultima run QC requires METRICS_PATH or METRICS_S3_URI in config/runs.tsv"
-    )
-if not Path(metrics_path).is_file():
-    raise SystemExit(f"[ERROR] Ultima run QC metrics file not found: {{metrics_path}}")
-if Path(metrics_path).stat().st_size == 0:
-    raise SystemExit(f"[ERROR] Ultima run QC metrics file is empty: {{metrics_path}}")
-
-payload = "run_qc=" + json.dumps(
-    {{"ultima": {{"run_s3_uri": source_s3_uri, "metrics_path": metrics_path}}}},
-    separators=(",", ":"),
-)
-print(shlex.quote(payload))
-PYULTIMACFG
-)"
-  DY_COMMAND="$DY_COMMAND --config $extra_config"
-}}
-
-ont_run_qc_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_ont_run_qc*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_pycoqc_readonly_sort() {{
-  python3 - <<'PYPYCOQC'
-from pathlib import Path
-
-roots = [Path("/fsx/resources/environments/conda/ubuntu")]
-matches = []
-for root in roots:
-    if root.exists():
-        matches.extend(root.glob("**/site-packages/pycoQC/pycoQC_plot.py"))
-
-if not matches:
-    print("[INFO] No installed pycoQC environment found for readonly-sort repair.")
-    raise SystemExit(0)
-
-parse_old = (
-    "data = data.dropna().values\\n"
-    "        data.sort()\\n"
-    "        half_sum = data.sum()/2\\n"
-    "        cum_sum = 0\\n"
-    "        for v in data:\\n"
-    "            cum_sum += v\\n"
-    "            if cum_sum >= half_sum:\\n"
-    "                return int(v)"
-)
-readonly_only = (
-    "data = data.dropna().to_numpy(copy=True)\\n"
-    "        data.sort()\\n"
-    "        half_sum = data.sum()/2\\n"
-    "        cum_sum = 0\\n"
-    "        for v in data:\\n"
-    "            cum_sum += v\\n"
-    "            if cum_sum >= half_sum:\\n"
-    "                return int(v)"
-)
-parse_new = (
-    'data = data.dropna().astype("int64").to_numpy(copy=True)\\n'
-    "        data.sort()\\n"
-    "        half_sum = int(data.sum())/2\\n"
-    "        cum_sum = 0\\n"
-    "        for v in data:\\n"
-    "            cum_sum += int(v)\\n"
-    "            if cum_sum >= half_sum:\\n"
-    "                return int(v)\\n"
-    "        return 0"
-)
-
-for path in sorted(set(matches)):
-    text = path.read_text(encoding="utf-8")
-    if parse_new in text:
-        print(f"[INFO] pycoQC readonly-sort repair already present: {{path}}")
-        continue
-    if readonly_only in text:
-        target = readonly_only
-    elif old in text:
-        target = old
-    else:
-        raise SystemExit(
-            f"[ERROR] pycoQC readonly-sort repair target not found in {{path}}"
-        )
-    path.write_text(text.replace(target, parse_new, 1), encoding="utf-8")
-    print(f"[INFO] Patched pycoQC readonly-sort repair: {{path}}")
-PYPYCOQC
-}}
-
-goleft_indexcov_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_alignstats*|*produce_multiqc_all*|*produce_relatedness*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_goleft_indexcov_empty_sex_arg() {{
-  python3 - <<'PYGOLEFT'
-from pathlib import Path
-
-path = Path("workflow/rules/go_left.smk")
-if not path.is_file():
-    raise SystemExit(f"[ERROR] goleft runtime repair target missing: {{path}}")
-
-old_with_sex = (
-    "        goleft indexcov --directory $gl --sex {{params.sexchrms:q}} "
-    "--fai {{params.huref}}.fai {{input.crai}} >> {{log}} 2>&1;"
-)
-old_without_sex = (
-    "        goleft indexcov --directory $gl "
-    "--fai {{params.huref}}.fai {{input.crai}} >> {{log}} 2>&1;"
-)
-new = (
-    "        set +e\\n"
-    "        goleft indexcov --directory $gl "
-    "--fai {{params.huref}}.fai {{input.crai}} >> {{log}} 2>&1\\n"
-    "        goleft_status=$?\\n"
-    "        set -e\\n"
-    '        if [[ "$goleft_status" != "0" ]]; then\\n'
-    "            if grep -Eiq 'no usable chroms?omes|no usable chromosomes' {{log}}; then\\n"
-    "                printf 'DYEC_RUNTIME_REPAIR: goleft skipped because input CRAI has no usable chromosomes.\\\\n' >> {{log}}\\n"
-    "            else\\n"
-    '                exit "$goleft_status"\\n'
-    "            fi\\n"
-    "        fi"
-)
-
-text = path.read_text(encoding="utf-8")
-if new in text:
-    print(f"[INFO] goleft empty-sex/no-usable-chromosomes repair already present: {{path}}")
-    raise SystemExit(0)
-if old_with_sex in text:
-    text = text.replace(old_with_sex, new, 1)
-elif old_without_sex in text:
-    text = text.replace(old_without_sex, new, 1)
+        observed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"[ERROR] existing cost-context receipt is invalid: {{exc}}") from exc
+    if observed != expected:
+        raise SystemExit("[ERROR] dry/live cost context drift detected; refusing continuation")
 else:
-    raise SystemExit(f"[ERROR] goleft runtime repair target not found in {{path}}")
-path.write_text(text, encoding="utf-8")
-print(f"[INFO] Patched goleft empty-sex/no-usable-chromosomes repair: {{path}}")
-PYGOLEFT
-}}
-
-mosdepth_empty_output_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_alignstats*|*produce_multiqc_all*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_mosdepth_empty_outputs() {{
-  python3 - <<'PYMOSDEPTH'
+    if path.exists():
+        raise SystemExit("[ERROR] fresh analysis unexpectedly contains a cost-context receipt")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(expected, indent=2, sort_keys=True) + chr(10), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+PYCOSTCONTEXT
+then
+  echo "__DAYLILY_ERROR__=cost_context_mismatch"
+  exit 26
+fi
+export DYEC_CLUSTER_BUDGET_NAME="$CLUSTER_BUDGET_VALUE"
+export DYEC_COST_CENTER_NAME="$COST_CENTER_VALUE"
+export DYEC_COST_CONTEXT_SHA256="$COST_CONTEXT_SHA256"
+unset PROJECT DAY_PROJECT DAYLILY_COST_CENTER TOTAL_BUDGET USED_BUDGET PERCENT_USED || true
+if ! status_v2 start-controller \
+  --session-name "$SESSION_NAME" \
+  --pid "$BASHPID" \
+  --command "$DY_COMMAND" \
+  --mode "$STATUS_MODE"; then
+  exit 25
+fi
+status_attempt_created=1
+python3 -c {write_controller_target_python}
+if [[ "$CONTINUATION_MODE" == "true" ]]; then
+  if ! "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation stage-pending \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" \
+    --attempt-id "$STATUS_ATTEMPT_ID" --controller-target "$CONTROLLER_TARGET_FILE"; then
+    exit 28
+  fi
+fi
+mkdir -p "$(dirname "$CONTROLLER_LOG_PATH")" "$(dirname "$CONTROLLER_DAG_PATH")"
+# Keep controller output on a regular file. A tee/process-substitution pipe can
+# remain open when workflow descendants inherit it, delaying foreground shell
+# completion and terminal receipt persistence until those descendants exit.
+{redirect_controller_log}
+mkdir -p config
+if [[ "$INPUT_STAGING_MODE" == "true" ]]; then
+  printf '%s' "$INPUTS_JSON_PAYLOAD" > config/controller_analysis_units_inputs.json
+  printf '%s' "$INPUTS_RECEIPT_PAYLOAD" > config/dyec_inputs_stage_receipt.json
+  if ! python3 - <<'PYINPUTS'
 from pathlib import Path
-
-path = Path("workflow/rules/mosdepth.smk")
-if not path.is_file():
-    raise SystemExit(f"[ERROR] mosdepth runtime repair target missing: {{path}}")
-
-parse_old = (
-    "        test -s {{output.summary:q}} || (printf 'ERROR: mosdepth summary output is missing or empty: %s\\\\n' {{output.summary:q}} | tee -a {{log.a:q}} >&2; exit 1)\\n"
-    "        test -s {{output.global_dist:q}} || (printf 'ERROR: mosdepth global_dist output is missing or empty: %s\\\\n' {{output.global_dist:q}} | tee -a {{log.a:q}} >&2; exit 1)\\n"
-    "        test -s {{output.region_dist:q}} || (printf 'ERROR: mosdepth region_dist output is missing or empty: %s\\\\n' {{output.region_dist:q}} | tee -a {{log.a:q}} >&2; exit 1)"
-)
-parse_new = (
-    "        if [ ! -s {{output.summary:q}} ]; then\\n"
-    "            printf 'chrom\\\\tlength\\\\tbases\\\\tmean\\\\tmin\\\\tmax\\\\ntotal\\\\t0\\\\t0\\\\t0\\\\t0\\\\t0\\\\n' > {{output.summary:q}}\\n"
-    "            printf 'DYEC_RUNTIME_REPAIR: mosdepth emitted no summary; wrote zero-coverage sentinel.\\\\n' >> {{log.a:q}}\\n"
-    "        fi\\n"
-    "        if [ ! -s {{output.global_dist:q}} ]; then\\n"
-    "            printf 'total\\\\t0\\\\t1\\\\n' > {{output.global_dist:q}}\\n"
-    "            printf 'DYEC_RUNTIME_REPAIR: mosdepth emitted no global distribution; wrote zero-coverage sentinel.\\\\n' >> {{log.a:q}}\\n"
-    "        fi\\n"
-    "        if [ ! -s {{output.region_dist:q}} ]; then\\n"
-    "            printf 'total\\\\t0\\\\t1\\\\n' > {{output.region_dist:q}}\\n"
-    "            printf 'DYEC_RUNTIME_REPAIR: mosdepth emitted no region distribution; wrote zero-coverage sentinel.\\\\n' >> {{log.a:q}}\\n"
-    "        fi"
-)
-
-text = path.read_text(encoding="utf-8")
-if parse_new in text:
-    print(f"[INFO] mosdepth empty-output repair already present: {{path}}")
-    raise SystemExit(0)
-if parse_old not in text:
-    raise SystemExit(f"[ERROR] mosdepth empty-output repair target not found in {{path}}")
-path.write_text(text.replace(parse_old, parse_new, 1), encoding="utf-8")
-print(f"[INFO] Patched mosdepth empty-output repair: {{path}}")
-PYMOSDEPTH
-}}
-
-rtg_vcfeval_parse_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_snv_concordances*|*produce_multiqc_all*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_rtg_vcfeval_parse_output_dir() {{
-  python3 - <<'PYRTGPARSE'
-from pathlib import Path
-
-path = Path("workflow/rules/rtg_vcfeval.smk")
-if not path.is_file():
-    raise SystemExit(f"[ERROR] RTG vcfeval runtime repair target missing: {{path}}")
-
-parse_old = (
-    '            export DAYLILY_BCFTOOLS_THREADS="{{threads}}"\\n'
-    "\\n"
-    "            python workflow/scripts/parse-vcfeval-summary.py \\\\\\n"
-)
-parse_new = (
-    '            export DAYLILY_BCFTOOLS_THREADS="{{threads}}"\\n'
-    "\\n"
-    '            mkdir -p "$(dirname {{output.mqc}})"\\n'
-    "\\n"
-    "            python workflow/scripts/parse-vcfeval-summary.py \\\\\\n"
-)
-rtg_mem_old = "            rtg vcfeval \\\\\\n"
-rtg_mem_new = (
-    "            rtg_mem_gb=$(( ({{resources.mem_mb}} * 85 / 100 + 1023) / 1024 ))\\n"
-    '            RTG_MEM="${{{{rtg_mem_gb}}}}G" rtg vcfeval \\\\\\n'
-)
-
-text = path.read_text(encoding="utf-8")
-changed = False
-if parse_new not in text:
-    if parse_old not in text:
-        raise SystemExit(f"[ERROR] RTG vcfeval parse output-dir repair target not found in {{path}}")
-    text = text.replace(parse_old, parse_new, 1)
-    changed = True
-if rtg_mem_new not in text:
-    if rtg_mem_old not in text:
-        raise SystemExit(f"[ERROR] RTG vcfeval JVM memory repair target not found in {{path}}")
-    text = text.replace(rtg_mem_old, rtg_mem_new, 1)
-    changed = True
-if changed:
-    path.write_text(text, encoding="utf-8")
-    print(f"[INFO] Patched RTG vcfeval parse/JVM-memory repair: {{path}}")
-else:
-    print(f"[INFO] RTG vcfeval parse/JVM-memory repair already present: {{path}}")
-PYRTGPARSE
-}}
-
-vep_zero_variant_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_vep*|*produce_multiqc_all*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_vep_empty_concat_fofn() {{
-  python3 - <<'PYVEPZERO'
-from pathlib import Path
-
-path = Path("workflow/rules/vep.smk")
-if not path.is_file():
-    raise SystemExit(f"[ERROR] VEP runtime repair target missing: {{path}}")
-
-old = (
-    "        if [ ! -s {{params.tmp_fofn}} ]; then\\n"
-    '            echo "ERROR: no non-empty VEP chromosome chunks to concatenate" >&2\\n'
-    "            exit 2\\n"
-    "        fi\\n"
-    "        mv {{params.tmp_fofn}} {{output.fofn}}"
-)
-new = (
-    "        if [ ! -s {{params.tmp_fofn}} ]; then\\n"
-    "            for count_path in {{input.ann_counts}}; do\\n"
-    '                echo "${{{{count_path%.record_count}}}}" >> {{params.tmp_fofn}}\\n'
-    "                break\\n"
-    "            done\\n"
-    "        fi\\n"
-    "        mv {{params.tmp_fofn}} {{output.fofn}}"
-)
-
-text = path.read_text(encoding="utf-8")
-if new in text:
-    print(f"[INFO] VEP zero-variant concat repair already present: {{path}}")
-    raise SystemExit(0)
-if old not in text:
-    raise SystemExit(f"[ERROR] VEP zero-variant concat repair target not found in {{path}}")
-path.write_text(text.replace(old, new, 1), encoding="utf-8")
-print(f"[INFO] Patched VEP zero-variant concat repair: {{path}}")
-PYVEPZERO
-}}
-
-contam_identity_zero_variant_runtime_repair_requested() {{
-  case "$DY_COMMAND" in
-    *produce_global_contam_check*|*produce_haplocheck_contam_identity*|*produce_read_haps_contam_identity*|*contam_identity*)
-      return 0
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}}
-
-patch_contam_identity_zero_variant_outputs() {{
-  python3 - <<'PYCONTAMZERO'
-from pathlib import Path
-
-path = Path("workflow/rules/contam_identity.smk")
-if not path.is_file():
-    raise SystemExit(f"[ERROR] contamination identity runtime repair target missing: {{path}}")
-
-hap_old = (
-    "        {{params.command:q}} --out \\"$result_prefix\\" --raw {{input.vcf:q}} > {{log:q}} 2>&1\\n"
-    '        test -s "$result_dir/contamination.txt"\\n'
-    '        test -s "$result_dir/contamination.raw.txt"\\n'
-    '        test -s "$result_dir/contamination.html"\\n'
-    '        cp "$result_dir/contamination.txt" {{output.contamination:q}}\\n'
-    '        cp "$result_dir/contamination.raw.txt" {{output.raw:q}}\\n'
-    '        cp "$result_dir/contamination.html" {{output.html:q}}'
-)
-hap_new = (
-    "        set +o pipefail\\n"
-    "        if gzip -cd {{input.vcf:q}} | grep -m 1 -q -v '^#'; then\\n"
-    "            has_variants=true\\n"
-    "        else\\n"
-    "            has_variants=false\\n"
-    "        fi\\n"
-    "        set -o pipefail\\n"
-    '        if [[ "$has_variants" == "true" ]]; then\\n'
-    "            set +e\\n"
-    "            {{params.command:q}} --out \\"$result_prefix\\" --raw {{input.vcf:q}} > {{log:q}} 2>&1\\n"
-    "            haplocheck_rc=$?\\n"
-    "            set -e\\n"
-    "            if grep -q 'outside the range.*rCRS only' {{log:q}}; then\\n"
-    "                printf 'SampleID\\tContamination Status\\tContamination Level\\tDistance\\tSample Coverage\\tMajor Haplogroup\\tMinor Haplogroup\\n%s\\tUNSUPPORTED_REFERENCE\\t0\\t\\t0\\t\\t\\n' {{wildcards.sample:q}} > {{output.contamination:q}}\\n"
-    "                printf 'SampleID\\tContamination Status\\tContamination Level\\tDistance\\tSample Coverage\\tMajor Haplogroup\\tMinor Haplogroup\\n%s\\tUNSUPPORTED_REFERENCE\\t0\\t\\t0\\t\\t\\n' {{wildcards.sample:q}} > {{output.raw:q}}\\n"
-    "                printf '<html><body>UNSUPPORTED_REFERENCE</body></html>\\n' > {{output.html:q}}\\n"
-    "                printf 'UNSUPPORTED_REFERENCE: haplocheck skipped because the input VCF is not restricted to rCRS positions.\\n' >> {{log:q}}\\n"
-    '            elif [[ "$haplocheck_rc" -eq 0 ]]; then\\n'
-    '                test -s "$result_dir/contamination.txt"\\n'
-    '                test -s "$result_dir/contamination.raw.txt"\\n'
-    '                test -s "$result_dir/contamination.html"\\n'
-    '                cp "$result_dir/contamination.txt" {{output.contamination:q}}\\n'
-    '                cp "$result_dir/contamination.raw.txt" {{output.raw:q}}\\n'
-    '                cp "$result_dir/contamination.html" {{output.html:q}}\\n'
-    "            else\\n"
-    '                exit "$haplocheck_rc"\\n'
-    "            fi\\n"
-    "        else\\n"
-    "            printf 'SampleID\\tContamination Status\\tContamination Level\\tDistance\\tSample Coverage\\tMajor Haplogroup\\tMinor Haplogroup\\n%s\\tNO_VARIANTS\\t0\\t\\t0\\t\\t\\n' {{wildcards.sample:q}} > {{output.contamination:q}}\\n"
-    "            printf 'SampleID\\tContamination Status\\tContamination Level\\tDistance\\tSample Coverage\\tMajor Haplogroup\\tMinor Haplogroup\\n%s\\tNO_VARIANTS\\t0\\t\\t0\\t\\t\\n' {{wildcards.sample:q}} > {{output.raw:q}}\\n"
-    "            printf '<html><body>NO_VARIANTS</body></html>\\n' > {{output.html:q}}\\n"
-    "            printf 'NO_VARIANTS: haplocheck skipped because the input VCF has no variant records.\\n' > {{log:q}}\\n"
-    "        fi"
-)
-
-read_haps_original_old = (
-    "        command -v {{params.command:q}} > /dev/null\\n"
-    "        test -s {{params.reliable_snp_file:q}}\\n"
-    "        {{params.command:q}} {{params.extra_args}} -fa {{params.ref:q}} {{input.bam:q}} {{params.reliable_snp_file:q}} {{input.vcf:q}} > {{output.txt:q}} 2> {{log:q}}\\n"
-    "        test -s {{output.txt:q}}\\n"
-    "        grep -q 'PASS_FAIL' {{output.txt:q}}\\n"
-    "        grep -q 'REASON' {{output.txt:q}}"
-)
-read_haps_partial_old = (
-    "        command -v {{params.command:q}} > /dev/null\\n"
-    "        test -s {{params.reliable_snp_file:q}}\\n"
-    "        set +o pipefail\\n"
-    "        if gzip -cd {{input.vcf:q}} | grep -m 1 -q -v '^#'; then\\n"
-    "            has_variants=true\\n"
-    "        else\\n"
-    "            has_variants=false\\n"
-    "        fi\\n"
-    "        set -o pipefail\\n"
-    '        if [[ "$has_variants" == "true" ]]; then\\n'
-    "            {{params.command:q}} {{params.extra_args}} -fa {{params.ref:q}} {{input.bam:q}} {{params.reliable_snp_file:q}} {{input.vcf:q}} > {{output.txt:q}} 2> {{log:q}}\\n"
-    "        else\\n"
-    "            printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA NO_VARIANTS\\n' > {{output.txt:q}}\\n"
-    "            printf 'NO_VARIANTS: read_haps skipped because the input VCF has no variant records.\\n' > {{log:q}}\\n"
-    "        fi\\n"
-    "        test -s {{output.txt:q}}\\n"
-    "        grep -q 'PASS_FAIL' {{output.txt:q}}\\n"
-    "        grep -q 'REASON' {{output.txt:q}}"
-)
-read_haps_empty_failure_old = (
-    "        set +o pipefail\\n"
-    "        if gzip -cd {{input.vcf:q}} | grep -m 1 -q -v '^#'; then\\n"
-    "            has_variants=true\\n"
-    "        else\\n"
-    "            has_variants=false\\n"
-    "        fi\\n"
-    "        set -o pipefail\\n"
-    '        if [[ "$has_variants" == "true" ]]; then\\n'
-    "            command -v {{params.command:q}} > /dev/null\\n"
-    "            test -s {{params.reliable_snp_file:q}}\\n"
-    "            {{params.command:q}} {{params.extra_args}} -fa {{params.ref:q}} {{input.bam:q}} {{params.reliable_snp_file:q}} {{input.vcf:q}} > {{output.txt:q}} 2> {{log:q}}\\n"
-    "        else\\n"
-    "            printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA NO_VARIANTS\\n' > {{output.txt:q}}\\n"
-    "            printf 'NO_VARIANTS: read_haps skipped because the input VCF has no variant records.\\n' > {{log:q}}\\n"
-    "        fi\\n"
-    "        test -s {{output.txt:q}}\\n"
-    "        grep -q 'PASS_FAIL' {{output.txt:q}}\\n"
-    "        grep -q 'REASON' {{output.txt:q}}"
-)
-read_haps_strict_precheck_old = (
-    "        set +o pipefail\\n"
-    "        if gzip -cd {{input.vcf:q}} | grep -m 1 -q -v '^#'; then\\n"
-    "            has_variants=true\\n"
-    "        else\\n"
-    "            has_variants=false\\n"
-    "        fi\\n"
-    "        set -o pipefail\\n"
-    '        if [[ "$has_variants" == "true" ]]; then\\n'
-    "            command -v {{params.command:q}} > /dev/null\\n"
-    "            test -s {{params.reliable_snp_file:q}}\\n"
-    "            set +e\\n"
-    "            {{params.command:q}} {{params.extra_args}} -fa {{params.ref:q}} {{input.bam:q}} {{params.reliable_snp_file:q}} {{input.vcf:q}} > {{output.txt:q}} 2> {{log:q}}\\n"
-    "            read_haps_rc=$?\\n"
-    "            set -e\\n"
-    "            if [[ \\\"$read_haps_rc\\\" != \\\"0\\\" ]] || [[ ! -s {{output.txt:q}} ]] || ! grep -q 'PASS_FAIL' {{output.txt:q}} || ! grep -q 'REASON' {{output.txt:q}}; then\\n"
-    "                printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA READ_HAPS_FAILED\\n' > {{output.txt:q}}\\n"
-    "                printf 'READ_HAPS_FAILED: read_haps exited with status %s or wrote no usable QC table.\\n' \\\"$read_haps_rc\\\" >> {{log:q}}\\n"
-    "            fi\\n"
-    "        else\\n"
-    "            printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA NO_VARIANTS\\n' > {{output.txt:q}}\\n"
-    "            printf 'NO_VARIANTS: read_haps skipped because the input VCF has no variant records.\\n' > {{log:q}}\\n"
-    "        fi\\n"
-    "        test -s {{output.txt:q}}\\n"
-    "        grep -q 'PASS_FAIL' {{output.txt:q}}\\n"
-    "        grep -q 'REASON' {{output.txt:q}}"
-)
-read_haps_new = (
-    "        set +o pipefail\\n"
-    "        if gzip -cd {{input.vcf:q}} | grep -m 1 -q -v '^#'; then\\n"
-    "            has_variants=true\\n"
-    "        else\\n"
-    "            has_variants=false\\n"
-    "        fi\\n"
-    "        set -o pipefail\\n"
-    '        if [[ "$has_variants" == "true" ]]; then\\n'
-    "            if ! command -v {{params.command:q}} > /dev/null; then\\n"
-    "                printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA READ_HAPS_UNAVAILABLE\\n' > {{output.txt:q}}\\n"
-    "                printf 'READ_HAPS_UNAVAILABLE: read_haps command is unavailable: %s\\n' {{params.command:q}} > {{log:q}}\\n"
-    "            elif [[ ! -s {{params.reliable_snp_file:q}} ]]; then\\n"
-    "                printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA READ_HAPS_MARKERS_UNAVAILABLE\\n' > {{output.txt:q}}\\n"
-    "                printf 'READ_HAPS_MARKERS_UNAVAILABLE: read_haps marker file is missing or empty: %s\\n' {{params.reliable_snp_file:q}} > {{log:q}}\\n"
-    "            else\\n"
-    "                set +e\\n"
-    "                {{params.command:q}} {{params.extra_args}} -fa {{params.ref:q}} {{input.bam:q}} {{params.reliable_snp_file:q}} {{input.vcf:q}} > {{output.txt:q}} 2> {{log:q}}\\n"
-    "                read_haps_rc=$?\\n"
-    "                set -e\\n"
-    "                if [[ \\\"$read_haps_rc\\\" != \\\"0\\\" ]] || [[ ! -s {{output.txt:q}} ]] || ! grep -q 'PASS_FAIL' {{output.txt:q}} || ! grep -q 'REASON' {{output.txt:q}}; then\\n"
-    "                printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA READ_HAPS_FAILED\\n' > {{output.txt:q}}\\n"
-    "                    printf 'READ_HAPS_FAILED: read_haps exited with status %s or wrote no usable QC table.\\n' \\\"$read_haps_rc\\\" >> {{log:q}}\\n"
-    "                fi\\n"
-    "            fi\\n"
-    "        else\\n"
-    "            printf 'SNP_PAIRS ERROR_PAIRS DOUBLE_ERROR_PAIR_COUNT DOUBLE_ERROR_FRACTION REL_ERROR_FRACTION NONSENSE_FRACTION PASS_FAIL REASON\\n0 0 0 0 0 0 NO_DATA NO_VARIANTS\\n' > {{output.txt:q}}\\n"
-    "            printf 'NO_VARIANTS: read_haps skipped because the input VCF has no variant records.\\n' > {{log:q}}\\n"
-    "        fi\\n"
-    "        test -s {{output.txt:q}}\\n"
-    "        grep -q 'PASS_FAIL' {{output.txt:q}}\\n"
-    "        grep -q 'REASON' {{output.txt:q}}"
-)
-
-text = path.read_text(encoding="utf-8")
-changed = False
-if hap_new not in text:
-    if hap_old not in text:
-        raise SystemExit(f"[ERROR] haplocheck zero-variant repair target not found in {{path}}")
-    text = text.replace(hap_old, hap_new, 1)
-    changed = True
-if read_haps_new not in text:
-    if read_haps_original_old in text:
-        text = text.replace(read_haps_original_old, read_haps_new, 1)
-        changed = True
-    elif read_haps_partial_old in text:
-        text = text.replace(read_haps_partial_old, read_haps_new, 1)
-        changed = True
-    elif read_haps_empty_failure_old in text:
-        text = text.replace(read_haps_empty_failure_old, read_haps_new, 1)
-        changed = True
-    elif read_haps_strict_precheck_old in text:
-        text = text.replace(read_haps_strict_precheck_old, read_haps_new, 1)
-        changed = True
-    else:
-        raise SystemExit(f"[ERROR] read_haps zero-variant repair target not found in {{path}}")
-if changed:
-    path.write_text(text, encoding="utf-8")
-    print(f"[INFO] Patched contamination identity zero-variant repair: {{path}}")
-else:
-    print(f"[INFO] contamination identity zero-variant repair already present: {{path}}")
-PYCONTAMZERO
-}}
-
-	BCLCONVERT_PROFILE_PATCH_REQUESTED=false
-	if [[ "$RUN_CONTEXT_MODE" == "true" ]]; then
-	  printf '%s' "$RUN_CONTEXT_PAYLOAD" > config/runs.tsv
-	  project_run_context_mounts
-	  materialize_runtime_table samples_table config/samples.tsv
-	  materialize_runtime_table units_table config/units.tsv
-	  if bclconvert_runtime_tables_requested; then
-	    generate_bclconvert_runtime_tables
-	    BCLCONVERT_PROFILE_PATCH_REQUESTED=true
-	  fi
-	  if ultima_run_qc_config_requested; then
-	    append_ultima_run_qc_config
-	  fi
-	elif [[ "$SAMPLE_CONFIG_MODE" == "true" ]]; then
-	  printf '%s' "$SAMPLES_PAYLOAD" > config/samples.tsv
-	  printf '%s' "$UNITS_PAYLOAD" > config/units.tsv
-	elif [[ "$INPUT_STAGING_MODE" == "true" ]]; then
-	  cp "$STAGE_SAMPLES" config/samples.tsv
-	  cp "$STAGE_UNITS" config/units.tsv
-	elif [[ "$BOOTSTRAP_TEST_CONFIG" == "true" ]]; then
-	  bootstrap_test_config
-	else
-	  echo "[INFO] Input staging skipped for this catalog command."
-	fi
+from daylily_ec.manifest_set import load_analysis_inputs
+from daylily_ec.analysis_recovery import materialize_recovery_source
+inputs = load_analysis_inputs(Path("config/controller_analysis_units_inputs.json"))
+recovery = inputs.provenance.get("artifact_recovery")
+if recovery is not None:
+    materialize_recovery_source(recovery, destination_analysis_root=Path.cwd().parent)
+PYINPUTS
+  then
+    exit 12
+  fi
+fi
 
 if [[ ! -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]]; then
   echo "[ERROR] Missing conda profile script at $HOME/miniconda3/etc/profile.d/conda.sh"
@@ -1702,10 +1608,157 @@ if [[ ! -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]]; then
 fi
 . "$HOME/miniconda3/etc/profile.d/conda.sh"
 shopt -s expand_aliases
-MERMAID_CHROME="$HOME/.cache/puppeteer/chrome/linux-148.0.7778.97/chrome-linux64/chrome"
-if [[ -z "${{PUPPETEER_EXECUTABLE_PATH:-}}" && -x "$MERMAID_CHROME" ]]; then
-  export PUPPETEER_EXECUTABLE_PATH="$MERMAID_CHROME"
-fi
+
+verify_pinned_dayoa_checkout() {{
+  local phase="$1"
+  local expected_commit=""
+  local actual_commit=""
+  local unexpected_paths
+  local disallowed_paths
+  local runtime_path
+  local evidence_phase
+  local evidence_prefix
+  local allowed_runtime_paths=""
+
+  record_checkout_result() {{
+    {source_check_command()} \
+      --repo-path "$repo_path" --attempt-id "$STATUS_ATTEMPT_ID" --phase "$phase" \
+      --reason "$1" --check-rc "$2" --paths "${{3:-}}" \
+      --allowed-paths "$allowed_runtime_paths" --source-ref "$DAYOA_GIT_REF" \
+      --expected-commit "$expected_commit" --actual-commit "$actual_commit" \
+      --workflow-rc "${{day_run_status:-}}" --controller-rc "${{workflow_status:-}}"
+  }}
+
+  # These are the only untracked runtime files that the catalog controller is
+  # permitted to materialize in a pinned DayOA checkout.  Keep this list exact:
+  # accepting an entire directory would turn the immutable-source verifier into
+  # a source-mutation bypass.
+  # Only the selected profile's three standard dy-a outputs and its template
+  # metadata are runtime artifacts; tracked templates remain immutable.
+  # The four literal ntc_metrics_inputs entries are source-owned fixture data,
+  # not permission to generate code or arbitrary configuration in that directory.
+  is_allowed_catalog_runtime_path() {{
+    case "$1" in
+      gatheredall.dragen_all_callers|gatheredall.dragen_all_callers.log|gatheredall.sentdhuomr.sv|gatheredall.sentdhuomr.sv.log|gatheredall.pangenome_sr|gatheredall.pangenome_sr.log)
+        # DayOA declares these exact gather outputs and logs for DRAGEN, Ultima hybrid SV, and pangenome short reads.
+        # Do not accept aliases, symlinks, or a broader gatheredall.* namespace.
+        [[ -f "$repo_path/$1" && ! -L "$repo_path/$1" ]]
+        return $?
+        ;;
+      .dyec/controller.log|.dyec/controller-dag.png|.dyec/cost-context.json|.dyec/status.json.lock|.dyec/status.json.tmp-*|status.json|analysis_artifacts.tsv|artifact_lineage.tsv|pipeline_details.md|pipeline_workflow_planned.mmd|pipeline_workflow_planned.pdf|pipeline_workflow_checkpoint_*.mmd|pipeline_workflow_checkpoint_*.pdf|pipeline_workflow_final_success.mmd|pipeline_workflow_final_success.pdf|pipeline_workflow_final_failed.mmd|pipeline_workflow_final_failed.pdf|config/controller_analysis_units_inputs.json|config/dyec_inputs_stage_receipt.json|config/concordance/*|config/ntc_metrics_inputs/empty_R1.fastq.gz|config/ntc_metrics_inputs/empty_R2.fastq.gz|config/ntc_metrics_inputs/empty_ont.cram|config/ntc_metrics_inputs/empty_ont.cram.crai|config/day_profiles/{args.day_profile}/.template-source.metadata|config/day_profiles/{args.day_profile}/config.yaml|config/day_profiles/{args.day_profile}/profile_env.bash|config/day_profiles/{args.day_profile}/rule_config.yaml|.java/fonts/*/fcinfo-*.properties|.pki/nssdb/cert9.db|.pki/nssdb/key4.db|.pki/nssdb/pkcs11.txt)
+
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }}
+  if [[ "$(git -C "$repo_path" rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]]; then
+    echo "[ERROR] DayOA checkout is not a Git work tree during $phase: $repo_path"
+    record_checkout_result git_work_tree_missing 25 "$repo_path"
+    return $?
+  fi
+  if ! expected_commit="$(git -C "$repo_path" rev-parse --verify "${{DAYOA_GIT_REF}}^{{commit}}" 2>/dev/null)"; then
+    echo "[ERROR] Cannot resolve selected DayOA ref during $phase: $DAYOA_GIT_REF"
+    record_checkout_result selected_dayoa_ref_unresolved 25 "$DAYOA_GIT_REF"
+    return $?
+  fi
+  if ! actual_commit="$(git -C "$repo_path" rev-parse --verify HEAD 2>/dev/null)"; then
+    echo "[ERROR] Cannot resolve DayOA HEAD during $phase: $repo_path"
+    record_checkout_result dayoa_head_unresolved 25 "$repo_path"
+    return $?
+  fi
+  if [[ "$actual_commit" != "$expected_commit" ]]; then
+    echo "[ERROR] DayOA HEAD differs from selected ref during $phase: expected=$expected_commit actual=$actual_commit"
+    record_checkout_result pinned_dayoa_commit_mismatch 25 "$repo_path"
+    return $?
+  fi
+  if [[ -n "$PINNED_SOURCE_TEST_OVERRIDE" ]]; then
+    evidence_phase="${{phase// /_}}"
+    evidence_prefix="$DAYLILY_RUN_DIR/pinned-source-test-override-$evidence_phase"
+    {{
+      printf 'reason=%s\n' "$PINNED_SOURCE_TEST_OVERRIDE"
+      printf 'phase=%s\n' "$phase"
+      printf 'requested_ref=%s\n' "$DAYOA_GIT_REF"
+      printf 'expected_commit=%s\n' "$expected_commit"
+      printf 'actual_commit=%s\n' "$actual_commit"
+      git -C "$repo_path" status --short --untracked-files=all
+    }} > "$evidence_prefix.status.txt"
+    git -C "$repo_path" diff --binary -- > "$evidence_prefix.worktree.patch"
+    git -C "$repo_path" diff --cached --binary -- > "$evidence_prefix.index.patch"
+    git -C "$repo_path" ls-files --others --exclude-standard > "$evidence_prefix.untracked.txt"
+    echo "[WARN] Explicit pinned-source test override active during $phase; source evidence recorded at $evidence_prefix.*"
+    record_checkout_result explicit_dry_source_override 0
+    return $?
+  fi
+  if ! git -C "$repo_path" diff --quiet --; then
+    echo "[ERROR] DayOA tracked source is modified during $phase; controller mutation is forbidden."
+    git -C "$repo_path" diff --name-only --
+    record_checkout_result tracked_source_modified 25 "$(git -C "$repo_path" diff --name-only --)"
+    return $?
+  fi
+  if ! git -C "$repo_path" diff --cached --quiet --; then
+    echo "[ERROR] DayOA staged source is modified during $phase; controller mutation is forbidden."
+    git -C "$repo_path" diff --cached --name-only --
+    record_checkout_result staged_source_modified 25 "$(git -C "$repo_path" diff --cached --name-only --)"
+    return $?
+  fi
+  if ! unexpected_paths="$(git -C "$repo_path" ls-files --others --exclude-standard)"; then
+    echo "[ERROR] Cannot inventory DayOA untracked paths during $phase."
+    record_checkout_result untracked_inventory_failed 25 "$repo_path"
+    return $?
+  fi
+  disallowed_paths=""
+  while IFS= read -r runtime_path; do
+    [[ -z "$runtime_path" ]] && continue
+    if ! is_allowed_catalog_runtime_path "$runtime_path"; then
+      disallowed_paths+="$runtime_path"$'\\n'
+    else
+      allowed_runtime_paths+="$runtime_path"$'\\n'
+    fi
+  done <<< "$unexpected_paths"
+  if [[ -n "$disallowed_paths" ]]; then
+    echo "[ERROR] DayOA checkout has untracked nonignored entries during $phase; generated source is forbidden."
+    printf '%s' "$disallowed_paths"
+    record_checkout_result untracked_source_paths 25 "$disallowed_paths"
+    return $?
+  fi
+  echo "[INFO] Verified immutable pinned DayOA checkout during $phase: $actual_commit"
+  record_checkout_result immutable_source_verified 0
+}}
+
+ensure_dayoa_shortcuts() {{
+  if [[ -f "bin/day_activate" ]]; then
+    day-activate() {{
+      source bin/day_activate "$@"
+    }}
+    dy-a() {{
+      source bin/day_activate "$@"
+    }}
+  fi
+  if [[ -x "bin/day_run" || -f "bin/day_run" ]]; then
+    day-run() {{
+      bin/day_run "$@"
+    }}
+    dy-r() {{
+      bin/day_run "$@"
+    }}
+  fi
+}}
+
+apply_cost_context() {{
+  export DYEC_CLUSTER_BUDGET_NAME="$CLUSTER_BUDGET_VALUE"
+  export DYEC_COST_CENTER_NAME="$COST_CENTER_VALUE"
+  export DYEC_COST_CONTEXT_SHA256="$COST_CONTEXT_SHA256"
+  unset PROJECT DAY_PROJECT DAYLILY_COST_CENTER TOTAL_BUDGET USED_BUDGET PERCENT_USED || true
+}}
+
+apply_budget_overrides() {{
+  if [[ -n "$DAY_PASS_ON_BUDGET_EXCEEDED_VALUE" ]]; then
+    export DAY_PASS_ON_BUDGET_EXCEEDED="$DAY_PASS_ON_BUDGET_EXCEEDED_VALUE"
+  fi
+}}
 
 run_dy_command() {{
   local command="$1"
@@ -1721,177 +1774,313 @@ run_dy_command() {{
   if [[ "$dyoainit_source_needed" == "true" ]]; then
     set +u
     set --
-    source dyoainit
+    apply_budget_overrides
+    source dyoainit "${{dyoa_args[@]}}"
     local source_status=$?
-    set -u
+    set +u
     if [[ "$source_status" != "0" ]]; then
       return "$source_status"
     fi
+    ensure_dayoa_shortcuts
+    apply_cost_context
+    apply_budget_overrides
   fi
   set +u
   eval "$command"
   local command_status=$?
-  set -u
+  set +u
   return "$command_status"
 }}
 
 declare -a dyoa_args=()
-if [[ -n "$PROJECT_VALUE" ]]; then
-  dyoa_args+=(--project {project_arg})
-  export PROJECT="$PROJECT_VALUE"
+dyoa_args+=(--cluster-budget-name "$CLUSTER_BUDGET_VALUE")
+dyoa_args+=(--cost-center "$COST_CENTER_VALUE")
+if [[ "$SKIP_CLUSTER_BUDGET_CHECK" == "true" ]]; then
+  dyoa_args+=(--skip-cluster-budget-check)
 else
-  unset PROJECT || true
+  dyoa_args+=(--strict-cluster-budget-check)
 fi
-if [[ "$SKIP_PROJECT_CHECK" == "true" ]]; then
-  dyoa_args+=(--skip-project-check)
-fi
+apply_cost_context
+apply_budget_overrides
 if [[ "$DEFAULT_ACTIVATION" == "true" ]]; then
-  set +u
-  . dyoainit "${{dyoa_args[@]}}"
-  set -u
   set +e
   set +u
-  . bin/day_activate slurm {shlex.quote(args.genome)} remote
+  source dyoainit "${{dyoa_args[@]}}"
+  init_status=$?
+  set +u
+  if [[ "$init_status" != "0" ]]; then
+    echo "[ERROR] dyoainit failed with status $init_status"
+    exit "$init_status"
+  fi
+  ensure_dayoa_shortcuts
+  apply_cost_context
+  apply_budget_overrides
+  set +e
+  set +u
+  dy-a {shlex.quote(args.day_profile)} {shlex.quote(args.genome)}
   activate_status=$?
-  set -u
-  set -e
+  set +u
   if [[ "$activate_status" != "0" ]]; then
-    echo "[ERROR] day_activate failed with status $activate_status"
+    echo "[ERROR] dy-a failed with status $activate_status"
     exit "$activate_status"
   fi
 fi
-if [[ "$BCLCONVERT_PROFILE_PATCH_REQUESTED" == "true" ]]; then
-  patch_bclconvert_profile_config
-  patch_bclconvert_lane_split
-fi
-	if ont_run_qc_runtime_repair_requested; then
-	  patch_pycoqc_readonly_sort
-	fi
-	if goleft_indexcov_runtime_repair_requested; then
-	  patch_goleft_indexcov_empty_sex_arg
-	fi
-	if mosdepth_empty_output_runtime_repair_requested; then
-	  patch_mosdepth_empty_outputs
-	fi
-	if rtg_vcfeval_parse_runtime_repair_requested; then
-	  patch_rtg_vcfeval_parse_output_dir
-	fi
-	if vep_zero_variant_runtime_repair_requested; then
-	  patch_vep_empty_concat_fofn
-	fi
-	if contam_identity_zero_variant_runtime_repair_requested; then
-	  patch_contam_identity_zero_variant_outputs
-	fi
-	set +e
-	run_dy_command "$DY_COMMAND"
-workflow_status=$?
-set -e
-should_export=false
-case "$EXPORT_TRIGGER" in
-  none) should_export=false ;;
-  on-success) [[ "$workflow_status" -eq 0 ]] && should_export=true ;;
-  on-fail) [[ "$workflow_status" -ne 0 ]] && should_export=true ;;
-  all) should_export=true ;;
-  *) echo "[ERROR] Invalid EXPORT_TRIGGER=$EXPORT_TRIGGER"; workflow_status=20 ;;
-esac
-if [[ "$should_export" == "true" ]]; then
-  if [[ -z "$EXPORT_DESTINATION_S3_URI" ]]; then
-    echo "[ERROR] Export requested but EXPORT_DESTINATION_S3_URI is empty"
-    workflow_status=21
-  else
-    if ! remove_run_dir_projection_links; then
-      workflow_status=22
-    else
-      mkdir -p "$DAYLILY_RUN_DIR/export"
-      registration_args=()
-      if [[ -n "$ARTIFACT_REGISTRATION_COMMAND_ID" ]]; then
-        registration_args+=(--artifact-registration-command-id "$ARTIFACT_REGISTRATION_COMMAND_ID")
-        registration_args+=(--dewey-url "$DEWEY_URL")
-        registration_args+=(--dewey-token-env "$DEWEY_TOKEN_ENV")
-        if [[ -n "$DEWEY_ANALYSIS_DIR_EXTERNAL_OBJECT_ID" ]]; then
-          registration_args+=(--dewey-analysis-dir-external-object-id "$DEWEY_ANALYSIS_DIR_EXTERNAL_OBJECT_ID")
-          registration_args+=(--dewey-run-artifact-euid "$DEWEY_RUN_ARTIFACT_EUID")
-          registration_args+=(--dewey-ursa-analysis-euid "$DEWEY_URSA_ANALYSIS_EUID")
-        fi
-      fi
-      set +e
-      env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE dyec export \
-        --region {shlex.quote(region)} \
-        --cluster {shlex.quote(cluster_name)} \
-        --source-path "$clone_root" \
-        --destination-s3-uri "$EXPORT_DESTINATION_S3_URI" \
-        --output-dir "$DAYLILY_RUN_DIR/export" \
-        "${{registration_args[@]}}"
-      export_status=$?
-      set -e
-      if [[ "$export_status" -ne 0 ]]; then
-        echo "[ERROR] Export failed with status $export_status"
-        workflow_status="$export_status"
-      elif [[ "$DELETE_ON_EXPORT_SUCCESS" == "true" ]]; then
-        rm -rf -- "$clone_root"
-        echo "[INFO] Deleted FSx analysis directory after successful export: $clone_root"
-      fi
-    fi
+if [[ "$INPUT_STAGING_MODE" == "true" || {"true" if freeze_reused_graph_inputs else "false"} == "true" ]]; then
+  materialization_source_commit="$(git rev-parse HEAD)"
+  python -m daylily_omics_analysis.cli inputs freeze \
+    --inputs-json config/controller_analysis_units_inputs.json \
+    --profile {shlex.quote(args.day_profile)} --biome AWSPC \
+    --genome-build {shlex.quote(args.genome)} \
+    --source-version "$DAYOA_GIT_REF" --source-commit "$materialization_source_commit" \
+    --in-place
+  materialization_status=$?
+  if [[ "$materialization_status" != "0" ]]; then
+    exit "$materialization_status"
   fi
 fi
+if ! verify_pinned_dayoa_checkout "before workflow dispatch"; then
+  exit 25
+fi
+if [[ "$DRY_PROOF_MODE" == "true" ]]; then
+  if ! "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation freeze \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" \
+    --attempt-id "$STATUS_ATTEMPT_ID"; then
+    exit 28
+  fi
+elif [[ "$CONTINUATION_MODE" == "true" ]]; then
+  if ! "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation accept \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" \
+    --attempt-id "$STATUS_ATTEMPT_ID" --controller-target "$CONTROLLER_TARGET_FILE"; then
+    exit 28
+  fi
+fi
+
+	controller_dag_baseline="$DAYLILY_RUN_DIR/controller-dag-baseline.txt"
+	controller_dag_stop="$DAYLILY_RUN_DIR/controller-dag-monitor.stop"
+	controller_dag_error="$DAYLILY_RUN_DIR/controller-dag-error.txt"
+	controller_dag_source="$DAYLILY_RUN_DIR/controller-dag-source.txt"
+	controller_dag_candidate="$repo_path/dags/dag.png"
+	rm -f "$controller_dag_stop" "$controller_dag_error" "$controller_dag_source"
+	if [[ -f "$controller_dag_candidate" ]]; then
+	  stat -c '%y:%s' "$controller_dag_candidate" > "$controller_dag_baseline"
+	else
+	  : > "$controller_dag_baseline"
+	fi
+
+	sync_controller_dag() {{
+	  local baseline=""
+	  local current=""
+	  local allow_empty="${{1:-false}}"
+	  if [[ -f "$CONTROLLER_DAG_PATH" ]]; then
+	    return 0
+	  fi
+	  if [[ ! -f "$controller_dag_candidate" ]]; then
+	    return 1
+	  fi
+	  # While dy-r runs, its initial empty placeholder is not a finished render.
+	  # After it returns, retain an empty placeholder as explicitly nonfatal.
+	  if [[ "$allow_empty" != "true" && ! -s "$controller_dag_candidate" ]]; then
+	    return 1
+	  fi
+	  current="$(stat -c '%y:%s' "$controller_dag_candidate")"
+	  if [[ -s "$controller_dag_baseline" ]]; then
+	    baseline="$(<"$controller_dag_baseline")"
+	  fi
+	  if [[ -n "$baseline" && "$current" == "$baseline" ]]; then
+	    return 1
+	  fi
+	  cp --no-clobber -- "$controller_dag_candidate" "$CONTROLLER_DAG_PATH"
+	  if [[ ! -f "$CONTROLLER_DAG_PATH" ]]; then
+	    printf 'failed to create stable DAG copy from %s\n' "$controller_dag_candidate" \
+	      > "$controller_dag_error"
+	    return 2
+	  fi
+	  printf '%s\n' "$controller_dag_candidate" > "$controller_dag_source"
+	  return 0
+	}}
+
+	monitor_controller_dag() {{
+	  # Housekeeping exits through its stop marker, reaping its foreground child.
+	  # Do not let controller Ctrl-C terminate this shell while leaving that child.
+	  trap '' INT
+	  while [[ ! -e "$controller_dag_stop" ]]; do
+	    if sync_controller_dag; then
+	      return 0
+	    fi
+	    if [[ -s "$controller_dag_error" ]]; then
+	      return 2
+	    fi
+	    sleep 1
+	  done
+	  return 0
+	}}
+
+	monitor_controller_dag &
+	controller_dag_monitor_pid=$!
+{attempt_transcript_capture_shell()}
+{post_workflow_integrity_shell()}
+	status_log_status=0
+	if [[ "$transcript_sealed" == "true" ]]; then
+	  status_v2 record-snakemake-log \
+	    --log-path "${{transcript_partial%.partial}}.log" \
+	    --log-attribution "complete immutable dy-r attempt transcript" || status_log_status=$?
+	else
+	  status_v2 record-snakemake-log \
+	    --log-attribution "unavailable: no complete attempt transcript" || status_log_status=$?
+	fi
+	if [[ "$status_log_status" -ne 0 ]]; then
+	  echo "[ERROR] Failed to persist Snakemake log attribution in clone-resident status."
+	  [[ "$workflow_status" -ne 0 ]] || workflow_status=25
+	fi
+	set +e
+	cleanup_controller_helpers "$workflow_status"
+	sync_controller_dag true
+	controller_dag_sync_status=$?
+	if [[ "$controller_dag_monitor_status" -eq 2 || "$controller_dag_sync_status" -eq 2 ]]; then
+	  echo "[ERROR] Controller DAG evidence was ambiguous or could not be copied"
+	  [[ "$workflow_status" -ne 0 ]] || workflow_status=24
+	elif [[ "$DY_COMMAND" == *"--produce-dag true"* && ! -f "$CONTROLLER_DAG_PATH" ]]; then
+	  echo "[ERROR] DY_COMMAND requested a DAG but no exact new DAG PNG was produced"
+	  [[ "$workflow_status" -ne 0 ]] || workflow_status=24
+	elif [[ "$DY_COMMAND" == *"--produce-dag true"* && ! -s "$CONTROLLER_DAG_PATH" ]]; then
+	  echo "[WARNING] DAG rendering unavailable; retained empty PNG placeholder. Workflow status is unchanged."
+	fi
 export DAYLILY_STATUS_FINALIZED=1
-export DAYLILY_STATUS_COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-export DAYLILY_STATUS_EXIT_CODE="$workflow_status"
-write_status
-echo "[INFO] Workflow exited with status $workflow_status"
+if ! status_v2 finish-controller --exit-code "$workflow_status"; then
+  echo "[ERROR] Failed to finalize clone-resident controller status (rc=$workflow_status)."
+  [[ "$workflow_status" -ne 0 ]] || workflow_status=25
+fi
+publish_controller_helper_cleanup "$workflow_status"
+if [[ "$DRY_PROOF_MODE" == "true" && "$controller_helper_cleanup_failed" == "0" ]]; then
+  if ! "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation finish-dry \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST" \
+    --attempt-id "$STATUS_ATTEMPT_ID" --controller-target "$CONTROLLER_TARGET_FILE"; then
+    echo "[ERROR] Native dry-proof unavailable; actual workflow return codes are preserved."
+  fi
+elif [[ "$DRY_PROOF_MODE" == "true" ]]; then
+  echo "[ERROR] Native dry-proof withheld: controller helper cleanup incomplete."
+fi
+{before_release}
+if [[ "$controller_helper_cleanup_failed" == "0" ]]; then
+  if [[ "{str(release_after_live).lower()}" == "true" && "$STATUS_MODE" == "live" && "$workflow_status" == "0" && "$analysis_lock_acquired" == "1" ]]; then
+    if ! dyec --json workflow release-cache --analysis-root "$clone_root" --attempt-id "$STATUS_ATTEMPT_ID"; then
+      echo "[ERROR] Results cache release failed for $clone_root attempt $STATUS_ATTEMPT_ID; live workflow rc=0."
+    fi
+  fi
+  release_analysis_lock_on_exit "$workflow_status"
+  analysis_lock_acquired=0
+fi
+{after_unlock}
 if [[ ! -d "$clone_root" ]]; then
   exit "$workflow_status"
 fi
 exec bash -il
 """
 
+    payload_s3_uri = ""
+    if args.payload_staging_s3_uri:
+        payload_s3_uri = stage_workflow_launch_payload(
+            pipeline_script=pipeline_script,
+            args=args,
+            cluster_name=cluster_name,
+            analysis_id=analysis_id,
+            inputs_json_content=inputs_json_content,
+            inputs_receipt=inputs_receipt,
+        )
+
+    if payload_s3_uri:
+        work_script_materialization = f"""
+payload_archive="$run_dir/workflow-launch-payload.tgz"
+payload_dir="$run_dir/payload"
+mkdir -p "$payload_dir"
+aws s3 cp {shlex.quote(payload_s3_uri)} "$payload_archive" --region {shlex.quote(region)}
+tar -xzf "$payload_archive" -C "$payload_dir"
+work_script="$payload_dir/dyec-controller-launch.sh"
+if [[ ! -s "$work_script" ]]; then
+  echo "__DAYLILY_ERROR__=missing_payload_work_script"
+  exit 8
+fi
+chmod 0700 "$work_script"
+echo "__DAYLILY_PAYLOAD_S3_URI__={payload_s3_uri}"
+"""
+    else:
+        work_script_materialization = f"""
+work_script="$run_dir/dyec-controller-launch.sh"
+cat <<'PAYLOAD' > "$work_script"
+{pipeline_script}
+PAYLOAD
+chmod 0700 "$work_script"
+"""
+
     tmux_script = f"""
-set -euo pipefail
+set +e +u
 SESSION_NAME={shlex.quote(args.session_name)}
 ANALYSIS_ID={shlex.quote(analysis_id)}
 EXECUTING_ENTITY={shlex.quote(executing_entity)}
 REPO_KEY={shlex.quote(args.repository)}
-analysis_root=$(python3 - <<'PYCONFIG'
+REPLACE_EXISTING_ANALYSIS_DIR={replace_existing_analysis_dir}
+REUSE_EXISTING_ANALYSIS_DIR={reuse_existing_analysis_dir}
+DYEC_CONTROLLER_PYTHON="$HOME/miniconda3/envs/DAY-EC/bin/python"
+workspace_parent=$("$DYEC_CONTROLLER_PYTHON" - "$EXECUTING_ENTITY" {shlex.quote(json.dumps(binding))} <<'PYCONFIG'
+import json
+import sys
 from pathlib import Path
-analysis_root = '/fsx/analysis_results'
-config_path = Path.home() / '.config/daylily/daylily_cli_global.yaml'
-if config_path.exists():
-    for line in config_path.read_text().splitlines():
-        line = line.strip()
-        if line.startswith('analysis_root:'):
-            analysis_root = line.split(':', 1)[1].strip()
-            break
-print(analysis_root.rstrip('/'))
+import yaml
+
+config = yaml.safe_load((Path.home() / ".config/daylily/daylily_cli_global.yaml").read_text())["daylily"]
+expected = json.loads(sys.argv[2])
+if expected is not None:
+    from daylily_ec.results_binding import headnode_binding_for_config
+    if headnode_binding_for_config(config) != expected:
+        raise SystemExit("Cluster and headnode results bindings disagree.")
+    print(expected["fsx_path"].rstrip("/"))
+else:
+    if config.get("analysis_results_storage") or Path("/etc/daylily/analysis-results-binding.json").exists():
+        raise SystemExit("Legacy cluster identity conflicts with headnode results configuration.")
+    root = Path(config["analysis_root"])
+    if not root.is_absolute():
+        raise SystemExit("Configured analysis root must be absolute.")
+    print(root / sys.argv[1])
 PYCONFIG
-)
-repo_relative=$(python3 - <<'PYREPOS'
+) || exit 8
+repo_relative=$("$DYEC_CONTROLLER_PYTHON" - <<'PYREPOS'
 from pathlib import Path
-repo_key = {repository_literal}
-relative = 'daylily-omics-analysis'
-config_path = Path.home() / '.config/daylily/daylily_pipeline_command_catalog.yaml'
-if config_path.exists():
-    current_key = None
-    for raw in config_path.read_text().splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        if stripped.endswith(':'):
-            current_key = stripped[:-1].strip()
-            continue
-        if current_key == repo_key and stripped.startswith('relative_path:'):
-            relative = stripped.split(':', 1)[1].strip()
-            break
-print(relative.strip())
+import yaml
+
+catalog = yaml.safe_load((Path.home() / ".config/daylily/daylily_pipeline_command_catalog.yaml").read_text())
+relative = catalog["repositories"][{repository_literal}]["relative_path"]
+if not isinstance(relative, str) or not relative or Path(relative).name != relative or relative in (".", ".."):
+    raise SystemExit("Invalid configured repository-relative clone directory.")
+print(relative)
 PYREPOS
-)
-analysis_root=${{analysis_root%/}}
-run_dir="/home/ubuntu/daylily-runs/$SESSION_NAME"
-clone_root="$analysis_root/$EXECUTING_ENTITY/$ANALYSIS_ID"
+) || exit 8
+REMOTE_USER={shlex.quote(remote_user)}
+run_dir="/home/$REMOTE_USER/daylily-runs/$SESSION_NAME"
+clone_root="$workspace_parent/$ANALYSIS_ID"
 repo_path="$clone_root/$repo_relative"
-work_script="$run_dir/launch.sh"
+work_script="$run_dir/dyec-controller-launch.sh"
+tmux_entrypoint="$run_dir/dyec-controller-entrypoint.sh"
 tmux_log="$run_dir/tmux.log"
 bootstrap_log="$run_dir/tmux-bootstrap.log"
-status_file="$run_dir/status.json"
+status_file="$repo_path/status.json"
+controller_target_file="$run_dir/controller_target.json"
+controller_log_path="$repo_path/.dyec/controller.log"
+controller_dag_path="$repo_path/.dyec/controller-dag.png"
+CONTINUATION_MODE={continuation_mode}
+CONTINUATION_REQUEST={continuation_request_literal}
+DYEC_CONTROLLER_PYTHON="$HOME/miniconda3/envs/DAY-EC/bin/python"
+if [[ "$CONTINUATION_MODE" == "true" ]]; then
+  continuation_claim_output="$("$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation claim \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST")"
+  continuation_claim_rc=$?
+  if [[ "$continuation_claim_rc" != "0" ]]; then
+    exit "$continuation_claim_rc"
+  fi
+  if [[ "$continuation_claim_output" != "__DYEC_CONTINUATION_CLAIM__=NEW" ]]; then
+    printf '%s\\n' "$continuation_claim_output"
+    exit 0
+  fi
+fi
 mkdir -p "$run_dir"
 : >"$tmux_log"
 export DAYLILY_RUN_DIR="$run_dir"
@@ -1906,51 +2095,180 @@ if tmux has-session -t "=$tmux_session_name" 2>/dev/null; then
   echo "__DAYLILY_ERROR__=session_exists"
   exit 8
 fi
+is_visit_only_analysis_root() {{
+  local candidate="$1"
+  local entry=""
+  local relative=""
+  local visit_count=0
+  if [[ ! -d "$candidate" || -L "$candidate" ]]; then
+    return 1
+  fi
+  if [[ ! -d "$candidate/.dayoa_agent" || -L "$candidate/.dayoa_agent" ]]; then
+    return 1
+  fi
+  if [[ ! -f "$candidate/.dayoa_agent/owner.json" || -L "$candidate/.dayoa_agent/owner.json" ]]; then
+    return 1
+  fi
+  if [[ ! -d "$candidate/.dayoa_agent/visits" || -L "$candidate/.dayoa_agent/visits" ]]; then
+    return 1
+  fi
+  while IFS= read -r -d '' entry; do
+    if [[ -L "$entry" ]]; then
+      return 1
+    fi
+    relative="${{entry#"$candidate/"}}"
+    case "$relative" in
+      .dayoa_agent|.dayoa_agent/owner.json|.dayoa_agent/visits)
+        ;;
+      .dayoa_agent/visits/*.jsonl)
+        if [[ ! -f "$entry" ]]; then
+          return 1
+        fi
+        visit_count=$((visit_count + 1))
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done < <(find "$candidate" -mindepth 1 -print0)
+  [[ "$visit_count" -gt 0 ]]
+}}
 if [[ -e "$clone_root" ]]; then
-  if [[ "$REPLACE_EXISTING_ANALYSIS_DIR" != "true" ]]; then
+  if [[ "$REUSE_EXISTING_ANALYSIS_DIR" == "true" ]]; then
+    if [[ ! -d "$clone_root" || ! -d "$repo_path" ]]; then
+      echo "__DAYLILY_ERROR__=existing_analysis_dir_invalid"
+      exit 8
+    fi
+  elif is_visit_only_analysis_root "$clone_root"; then
+    echo "__DAYLILY_VISIT_ONLY_ANALYSIS_ROOT__=$clone_root"
+  elif [[ "$REPLACE_EXISTING_ANALYSIS_DIR" != "true" ]]; then
     echo "__DAYLILY_ERROR__=analysis_dir_exists"
     exit 8
-  fi
-  if [[ -z "$analysis_root" || -z "$EXECUTING_ENTITY" || -z "$ANALYSIS_ID" ]]; then
+  elif [[ -z "$workspace_parent" || -z "$EXECUTING_ENTITY" || -z "$ANALYSIS_ID" ]]; then
     echo "__DAYLILY_ERROR__=unsafe_replace_existing_analysis_dir"
     exit 8
-  fi
-  expected_clone_root="$analysis_root/$EXECUTING_ENTITY/$ANALYSIS_ID"
-  if [[ "$clone_root" != "$expected_clone_root" || "$clone_root" == "/" ]]; then
+  elif [[ "$clone_root" != "$workspace_parent/$ANALYSIS_ID" || "$clone_root" == "/" ]]; then
     echo "__DAYLILY_ERROR__=unsafe_replace_existing_analysis_dir"
     exit 8
+  else
+    rm -rf -- "$clone_root"
+    echo "__DAYLILY_REPLACED_ANALYSIS_DIR__=$clone_root"
   fi
-  rm -rf -- "$clone_root"
-  echo "__DAYLILY_REPLACED_ANALYSIS_DIR__=$clone_root"
+elif [[ "$REUSE_EXISTING_ANALYSIS_DIR" == "true" ]]; then
+  echo "__DAYLILY_ERROR__=existing_analysis_dir_missing"
+  exit 8
 fi
-cat <<'PAYLOAD' > "$work_script"
-{pipeline_script}
-PAYLOAD
-chmod 0700 "$work_script"
-nohup tmux new-session -d -s "$tmux_session_name" \
-  -e "DAYLILY_RUN_DIR=$run_dir" \
-  -e "DAYLILY_REPO_PATH=$repo_path" \
-  -e "DAYLILY_TMUX_LOG=$tmux_log" \
-  "bash -lc 'source \"$work_script\" >>\"$tmux_log\" 2>&1'" >"$bootstrap_log" 2>&1 &
-SESSION_START_DEADLINE=$((SECONDS + 60))
-session_ready=false
-quick_status=""
-while true; do
-  if tmux has-session -t "=$tmux_session_name" 2>/dev/null; then
-    session_ready=true
+{work_script_materialization}
+{{
+  printf '%s\n' '#!/usr/bin/env bash' 'set +e +u'
+  printf 'export DAYLILY_RUN_DIR=%q\n' "$run_dir"
+  printf 'export DAYLILY_REPO_PATH=%q\n' "$repo_path"
+  printf 'export DAYLILY_TMUX_LOG=%q\n' "$tmux_log"
+  printf 'export DAYLILY_TMUX_SESSION=%q\n' "$tmux_session_name"
+  printf 'export DAYLILY_CONTROLLER_TARGET_FILE=%q\n' "$controller_target_file"
+  printf 'export DAYLILY_CONTROLLER_LOG_PATH=%q\n' "$controller_log_path"
+  printf 'export DAYLILY_CONTROLLER_DAG_PATH=%q\n' "$controller_dag_path"
+  printf 'export DAYLILY_WORK_SCRIPT=%q\n' "$work_script"
+  printf '%s\n' \
+    'export DAYLILY_TMUX_LOGIN_INTERACTIVE_FLAGS="$-"' \
+    'for f in ~/.bash_profile ~/.bash_login ~/.profile; do' \
+    '  if [[ -f "$f" ]]; then' \
+    '    source "$f" || true' \
+    '    break' \
+    '  fi' \
+    'done' \
+    'if [[ -f ~/.bashrc ]]; then' \
+    '  source ~/.bashrc || true' \
+    'fi' \
+    'set +e +u' \
+    'DAYLILY_CONTROLLER_STARTUP_JITTER_SECONDS=$((RANDOM % 11))' \
+    'echo "[DYEC] randomized ${{DAYLILY_CONTROLLER_STARTUP_JITTER_SECONDS}}-second controller startup delay before shared-runtime bootstrap" | tee -a "$DAYLILY_TMUX_LOG"' \
+    'sleep "$DAYLILY_CONTROLLER_STARTUP_JITTER_SECONDS"' \
+    'set +e' \
+    'bash "$DAYLILY_WORK_SCRIPT" >>"$DAYLILY_TMUX_LOG" 2>&1' \
+    'DAYLILY_WORK_SCRIPT_RC=$?' \
+    'echo "[DYEC] controller script exited rc=$DAYLILY_WORK_SCRIPT_RC; preserving tmux shell for inspection" | tee -a "$DAYLILY_TMUX_LOG"' \
+    'export DAYLILY_LAST_CONTROLLER_RC="$DAYLILY_WORK_SCRIPT_RC"' \
+    'exec bash --login --interactive'
+}} >"$tmux_entrypoint"
+chmod 0700 "$tmux_entrypoint"
+tmux new-session -d -s "$tmux_session_name" >"$bootstrap_log" 2>&1
+tmux_start_rc=$?
+if [[ "$tmux_start_rc" != "0" ]]; then
+  echo "__DAYLILY_ERROR__=tmux_start_failed"
+  sed -n '1,200p' "$bootstrap_log" || true
+  exit "$tmux_start_rc"
+fi
+tmux_pane_target="$tmux_session_name:0.0"
+tmux_pane_ready=false
+for _dyec_tmux_wait in $(seq 1 60); do
+  if tmux list-panes -t "$tmux_session_name:0" >/dev/null 2>>"$bootstrap_log"; then
+    tmux_pane_ready=true
     break
   fi
-  if [[ -f "$status_file" ]]; then
-    if quick_status="$(python3 - "$status_file" <<'PYQUICK'
+  sleep 1
+done
+if [[ "$tmux_pane_ready" != "true" ]]; then
+  echo "__DAYLILY_ERROR__=tmux_pane_start_timeout"
+  sed -n '1,200p' "$bootstrap_log" || true
+  exit 9
+fi
+tmux_command="source $(printf '%q' "$tmux_entrypoint")"
+tmux send-keys -t "$tmux_pane_target" "$tmux_command" C-m >>"$bootstrap_log" 2>&1
+tmux_send_rc=$?
+if [[ "$tmux_send_rc" != "0" ]]; then
+  echo "__DAYLILY_ERROR__=tmux_send_failed"
+  sed -n '1,200p' "$bootstrap_log" || true
+  exit "$tmux_send_rc"
+fi
+
+emit_controller_target() {{
+  if [[ ! -s "$controller_target_file" ]]; then
+    echo "__DAYLILY_ERROR__=controller_target_missing"
+    return 1
+  fi
+  python3 - "$controller_target_file" <<'PYTARGET'
 import json
 import sys
 from pathlib import Path
 
 payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-exit_code = payload.get("exit_code")
-if exit_code is None:
+print("__DYEC_CONTROLLER_TARGET__=" + json.dumps(payload, separators=(",", ":")))
+PYTARGET
+}}
+
+# Cloning and controller initialization precede the target receipt. Allow the
+# existing transport window instead of declaring failure after only one minute.
+SESSION_START_DEADLINE=$((SECONDS + {WORKFLOW_LAUNCH_TRANSPORT_TIMEOUT_SECONDS} - 60))
+session_ready=false
+quick_status=""
+while true; do
+  continuation_ready=true
+  if [[ "$CONTINUATION_MODE" == "true" && ! -s "$clone_root/.dyec/workflow-continuations/{args.continuation_id or ''}/receipt.json" ]]; then
+    continuation_ready=false
+  fi
+  if tmux has-session -t "=$tmux_session_name" 2>/dev/null && [[ -s "$controller_target_file" && "$continuation_ready" == "true" ]]; then
+    session_ready=true
+    break
+  fi
+  if [[ -f "$status_file" ]]; then
+    if quick_status="$(python3 - "$status_file" "$controller_target_file" <<'PYQUICK'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+target = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+attempt_id = target.get("status_attempt_id")
+attempt = next(
+    (item for item in payload.get("attempts", []) if item.get("attempt_id") == attempt_id),
+    None,
+)
+controller = attempt.get("controller") if isinstance(attempt, dict) else None
+exit_code = controller.get("exit_code") if isinstance(controller, dict) else None
+if isinstance(exit_code, bool) or not isinstance(exit_code, int):
     raise SystemExit(1)
-print(f"exit_code={{exit_code}}")
+print(f"controller_exit_code={{exit_code}}")
 PYQUICK
 )"; then
       break
@@ -1962,12 +2280,21 @@ PYQUICK
   sleep 1
 done
 if [[ "$session_ready" != "true" ]]; then
+  if [[ "$CONTINUATION_MODE" == "true" ]]; then
+    "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation emit \
+      --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST"
+    exit $?
+  fi
   if [[ -n "$quick_status" ]]; then
     echo "__DAYLILY_COMPLETED_QUICKLY__=$quick_status"
     echo "__DAYLILY_SESSION__=$SESSION_NAME"
     echo "__DAYLILY_TMUX_SESSION__=$tmux_session_name"
     echo "__DAYLILY_RUN_DIR__=$run_dir"
     echo "__DAYLILY_REPO_PATH__=$repo_path"
+    printf '%s\n' {shlex.quote(f"__DAYLILY_DY_COMMAND__={dy_command}")}
+    printf '%s\n' {shlex.quote(f"__DYEC_COST_CONTEXT__={cost_context_marker}")}
+    printf '%s\n' {target_identity_marker}
+    emit_controller_target
     exit 0
   fi
   if [[ -s "$bootstrap_log" ]]; then
@@ -1979,10 +2306,19 @@ if [[ "$session_ready" != "true" ]]; then
   echo "__DAYLILY_ERROR__=session_start_timeout"
   exit 8
 fi
+if [[ "$CONTINUATION_MODE" == "true" ]]; then
+  "$DYEC_CONTROLLER_PYTHON" -m daylily_ec.workflow_continuation emit \
+    --repo-path "$repo_path" --request-json "$CONTINUATION_REQUEST"
+  exit $?
+fi
 echo "__DAYLILY_SESSION__=$SESSION_NAME"
 echo "__DAYLILY_TMUX_SESSION__=$tmux_session_name"
 echo "__DAYLILY_RUN_DIR__=$run_dir"
 echo "__DAYLILY_REPO_PATH__=$repo_path"
+printf '%s\n' {shlex.quote(f"__DAYLILY_DY_COMMAND__={dy_command}")}
+printf '%s\n' {shlex.quote(f"__DYEC_COST_CONTEXT__={cost_context_marker}")}
+printf '%s\n' {target_identity_marker}
+emit_controller_target
 """
 
     result = run_shell(
@@ -1990,7 +2326,8 @@ echo "__DAYLILY_REPO_PATH__=$repo_path"
         region,
         tmux_script,
         profile=args.profile,
-        timeout=120,
+        as_user=remote_user,
+        timeout=WORKFLOW_LAUNCH_TRANSPORT_TIMEOUT_SECONDS,
         comment="Launch daylily workflow tmux session",
     )
     if result.stdout:
@@ -1999,9 +2336,19 @@ echo "__DAYLILY_REPO_PATH__=$repo_path"
         print(result.stderr, file=sys.stderr, end="")
 
     launch_info = parse_workflow_launch(result.stdout)
-    print(f"Tmux session '{launch_info.session_name}' created on the head node.")
+    if is_continuation:
+        print(f"Native continuation target: tmux session '{launch_info.session_name}'.")
+    else:
+        print(f"Tmux session '{launch_info.session_name}' created on the head node.")
     print(f"Run state directory: {launch_info.run_dir}")
     print(f"Workflow repo path: {launch_info.repo_path}")
+    print(f"Effective dy-r command: {launch_info.dy_command}")
+    print(f"Cluster budget: {cost_context.cluster_budget}")
+    print(f"Slurm cost center: {cost_context.cost_center}")
+    print(f"Cost context SHA-256: {cost_context.context_sha256}")
+    print(
+        "Controller target: " + json.dumps(launch_info.controller_target.to_dict(), sort_keys=True)
+    )
     print(
         "Reconnect with: daylily-ssh-into-headnode --profile {profile} --region {region} --cluster {cluster}".format(
             profile=args.profile,

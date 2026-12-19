@@ -1,6 +1,5 @@
 """HeartbeatManager — SNS topic + EventBridge Scheduler wiring (CP-015).
 
-Ports ``bin/helpers/setup_cluster_heartbeat.py`` into an importable library.
 Role resolution is delegated to :func:`daylily_ec.aws.iam.resolve_scheduler_role`.
 """
 
@@ -85,15 +84,11 @@ def ensure_topic_and_subscription(
     sns_client: Any,
     topic_name: str,
     email: str,
-    region: str,
-    account_id: str,
 ) -> str:
-    """Create (or locate) the SNS topic and subscribe *email*.
+    """Create the SNS topic and subscribe *email*, returning its ARN.
 
-    On ``AuthorizationError`` falls back to an existing topic ARN built
-    from the naming convention — exactly matching the original helper.
-
-    Returns the topic ARN.
+    Creation authority is required.  The function deliberately does not
+    construct an ARN and silently reuse a resource it cannot prove it owns.
     """
     try:
         topic_arn = sns_client.create_topic(Name=topic_name)["TopicArn"]
@@ -101,20 +96,10 @@ def ensure_topic_and_subscription(
         err_code = _error_code(exc)
         if err_code != "AuthorizationError":
             raise
-        # Fall back to existing topic when creation is forbidden.
-        topic_arn = f"arn:aws:sns:{region}:{account_id}:{topic_name}"
-        try:
-            sns_client.get_topic_attributes(TopicArn=topic_arn)
-        except Exception:
-            raise RuntimeError(
-                "SNS topic creation is forbidden and an existing topic "
-                f"named '{topic_name}' was not found. Create the topic "
-                "manually or grant SNS:CreateTopic permissions."
-            ) from exc
-        logger.warning(
-            "SNS:CreateTopic not permitted; using existing topic %s",
-            topic_arn,
-        )
+        raise RuntimeError(
+            "SNS topic creation is forbidden for "
+            f"'{topic_name}'. Grant SNS:CreateTopic and retry."
+        ) from exc
 
     # Subscribe email if not already subscribed.
     subs = sns_client.list_subscriptions_by_topic(TopicArn=topic_arn).get("Subscriptions", [])
@@ -259,7 +244,6 @@ def ensure_heartbeat(
     *,
     cluster_name: str,
     region: str,
-    account_id: str,
     email: str,
     schedule_expression: str,
     role_arn: str,
@@ -276,8 +260,6 @@ def ensure_heartbeat(
             sns_client,
             names.topic_name,
             email,
-            region,
-            account_id,
         )
 
         message = (

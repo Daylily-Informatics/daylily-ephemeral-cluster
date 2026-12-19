@@ -7,7 +7,7 @@ name = "daylily-ephemeral-cluster"
 dynamic = ["version"]
 description = "Infrastructure-as-code for ephemeral AWS ParallelCluster environments for bioinformatics"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [
@@ -20,17 +20,19 @@ dependencies = [
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "typer>=0.12,<1",
-    "cli-core-yo==2.1.1",
-    "daylily-omics-analysis==5.0.0",
-    # aws-parallelcluster 3.13.x still imports pkg_resources at runtime.
+    "cli-core-yo==2.2.0",
+    "rich>=14.0.0,<15.0.0",
+    # aws-parallelcluster 3.15.0 still imports pkg_resources at runtime.
     "setuptools<81",
+    # Runtime version reporting resolves exact source checkout tags on headnodes.
+    "setuptools-scm>=8",
     # Used by legacy bin/*.py tools (installed via setup.py script_files).
     "requests>=2.31.0",
     "tabulate>=0.8.10",
     "python-dateutil>=2.8.2",
     # Provides the `pcluster` CLI used by the control plane + scripts.
-    "aws-parallelcluster==3.13.2",
-    # aws-cdk 1.x, pulled by aws-parallelcluster 3.13.x, still calls the
+    "aws-parallelcluster==3.15.0",
+    # aws-cdk 1.x, pulled by aws-parallelcluster 3.15.0, still calls the
     # typeguard 2.x check_type(..., argname=...) API.
     "typeguard~=2.13.3",
     "pytest>=7.4.0",
@@ -47,8 +49,10 @@ dependencies = [
 ]
 
 [project.scripts]
-daylily-ec = "daylily_ec.cli:main"
 dyec = "daylily_ec.cli:main"
+
+[project.optional-dependencies]
+reports = ["reportlab>=4.0,<5"]
 
 [tool.setuptools_scm]
 tag_regex = "^(?P<version>\\d+\\.\\d+\\.\\d+(?:\\.\\d+)?)$"
@@ -63,9 +67,6 @@ include = ["daylib*", "daylily_ec*"]
 [tool.setuptools.package-data]
 "daylily_ec.resources" = ["payload/**"]
 
-[tool.setuptools.exclude-package-data]
-"daylily_ec.resources" = ["payload/quarantine/**"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
@@ -78,14 +79,14 @@ markers = [
 
 [tool.black]
 line-length = 100
-target-version = ['py39', 'py310', 'py311']
+target-version = ['py310', 'py311']
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false

@@ -11,13 +11,13 @@ fi
 
 dyinit_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "Warning: dyinit is deprecated. Use 'source ~/projects/daylily-ephemeral-cluster/activate' and 'eval \"\$(daylily-ec headnode init --emit-shell --non-interactive)\"' instead." >&2
+echo "Warning: dyinit is deprecated. Use 'source ~/projects/daylily-ephemeral-cluster/activate' and 'eval \"\$(dyec headnode init --emit-shell --non-interactive)\"' instead." >&2
 
 # shellcheck source=/dev/null
 source "${dyinit_repo_root}/activate" || return 1
 
-if ! command -v daylily-ec >/dev/null 2>&1; then
-    echo "Error: daylily-ec is not available after sourcing ${dyinit_repo_root}/activate." >&2
+if ! command -v dyec >/dev/null 2>&1; then
+    echo "Error: dyec is not available after sourcing ${dyinit_repo_root}/activate." >&2
     return 1
 fi
 
@@ -35,7 +35,7 @@ for arg in "$@"; do
 done
 
 if [[ "$dyinit_has_help" == "1" ]]; then
-    daylily-ec headnode init "$@"
+    dyec headnode init "$@"
     return $?
 fi
 
@@ -43,7 +43,7 @@ if [[ "$dyinit_has_emit_shell" != "1" ]]; then
     set -- "$@" --emit-shell
 fi
 
-dyinit_shell="$(daylily-ec headnode init "$@")" || return $?
+dyinit_shell="$(dyec headnode init "$@")" || return $?
 eval "${dyinit_shell}"
 
 unset arg

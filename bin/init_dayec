@@ -29,7 +29,7 @@ Behavior:
 
 Environment:
   DAYLILY_EC_INIT_DAYEC_PIP_SPEC   Pip install spec (e.g. git+https://...@<ref>).
-  DAYLILY_EC_RESOURCES_DIR         Overrides packaged resource lookup for environment.yaml.
+  DAYLILY_EC_RESOURCES_DIR         Required directory containing environment.yaml.
 EOF
 }
 
@@ -41,26 +41,13 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-resolve_daylily_res_dir() {
-  if [[ -n "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
-    echo "${DAYLILY_EC_RESOURCES_DIR}"
-    return 0
-  fi
-  if command -v daylily-ec >/dev/null 2>&1; then
-    daylily-ec resources-dir
-    return 0
-  fi
-  local script_dir repo_root
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  repo_root="$(cd "${script_dir}/.." && pwd)"
-  if [[ -d "${repo_root}/config" && -d "${repo_root}/bin" ]]; then
-    echo "${repo_root}"
-    return 0
-  fi
-  return 1
-}
-
-RES_DIR="$(resolve_daylily_res_dir)" || die "Error: could not resolve Daylily resources dir. Set DAYLILY_EC_RESOURCES_DIR or install daylily-ephemeral-cluster."
+if [[ -z "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
+  die "Error: DAYLILY_EC_RESOURCES_DIR is required. Source ./activate first."
+fi
+RES_DIR="${DAYLILY_EC_RESOURCES_DIR}"
+if [[ ! -d "${RES_DIR}" ]]; then
+  die "Error: DAYLILY_EC_RESOURCES_DIR is not a directory: ${RES_DIR}"
+fi
 
 mkdir -p "${HOME}/.config/daylily"
 
@@ -70,14 +57,6 @@ if ! command -v conda >/dev/null 2>&1; then
   fi
   die "Error: conda is not available in this shell. Install Miniconda first." 3
 fi
-
-CHANNELS_MAIN="https://repo.anaconda.com/pkgs/main"
-CHANNELS_R="https://repo.anaconda.com/pkgs/r"
-
-echo "Conda supports 'tos'; attempting programmatic acceptance (rerun-safe)..."
-conda config --set always_yes true >/dev/null 2>&1 || true
-conda tos accept --override-channels --channel "$CHANNELS_MAIN" >/dev/null 2>&1 || true
-conda tos accept --override-channels --channel "$CHANNELS_R"    >/dev/null 2>&1 || true
 
 env_exists=0
 if conda env list 2>/dev/null | awk '{print $1}' | grep -qx DAY-EC; then

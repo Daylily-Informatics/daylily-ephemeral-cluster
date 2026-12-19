@@ -15,10 +15,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
-from daylily_ec.state.models import PreflightReport, StateRecord
+from daylily_ec.state.models import PreflightReport, SlurmAccountingReceipt, StateRecord
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +96,86 @@ def write_state_record(record: StateRecord) -> Path:
     return dest
 
 
+def write_resource_receipt(
+    *,
+    cluster_name: str,
+    run_id: str,
+    resource_type: str,
+    payload: dict,
+) -> Path:
+    """Persist a pre-cluster AWS resource receipt before pcluster submission."""
+
+    cluster = _safe_cluster_name(cluster_name)
+    safe_resource_type = _safe_cluster_name(resource_type)
+    filename = f"resource_{safe_resource_type}_{cluster}_{run_id}.json"
+    dest = config_dir() / filename
+    dest.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    logger.info("Resource receipt written to %s", dest)
+    return dest
+
+
+def write_slurm_accounting_receipt(
+    receipt: SlurmAccountingReceipt,
+    *,
+    cluster_name: str,
+    run_id: str,
+    destination: Path | None = None,
+) -> Path:
+    """Persist a non-secret post-create Slurm accounting receipt.
+
+    The strict :class:`SlurmAccountingReceipt` schema is the redaction
+    boundary: callers cannot add connection endpoints, private addresses,
+    secrets, credentials, or arbitrary exception text to this artifact.
+    """
+
+    explicit_destination = destination is not None
+    if destination is None:
+        cluster = _safe_cluster_name(cluster_name)
+        filename = f"slurm_accounting_{cluster}_{run_id}_receipt.json"
+        dest = config_dir() / filename
+    else:
+        dest = destination.expanduser()
+        if not dest.is_absolute():
+            raise ValueError("Explicit Slurm accounting receipt destination must be absolute")
+        dest = dest.resolve()
+        if dest.exists():
+            raise FileExistsError(
+                f"Explicit Slurm accounting receipt destination already exists: {dest}"
+            )
+        if not dest.parent.is_dir():
+            raise ValueError(
+                "Explicit Slurm accounting receipt parent must already be a directory"
+            )
+    payload = json.dumps(receipt.model_dump(mode="json"), indent=2, sort_keys=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.",
+        suffix=".tmp",
+        dir=str(dest.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        if explicit_destination:
+            os.link(temporary, dest)
+        else:
+            os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+    logger.info("Slurm accounting receipt written to %s", dest)
+    return dest
+
+
 def load_state_record(path: Path) -> StateRecord:
     """Load a :class:`StateRecord` from a JSON file."""
     data = json.loads(path.read_text(encoding="utf-8"))
     return StateRecord(**data)
 
+
+def load_slurm_accounting_receipt(path: Path) -> SlurmAccountingReceipt:
+    """Load and validate a non-secret Slurm accounting receipt."""
+
+    return SlurmAccountingReceipt.model_validate_json(path.read_text(encoding="utf-8"))

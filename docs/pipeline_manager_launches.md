@@ -1,143 +1,103 @@
-# Pipeline Manager Launches
+# How do I launch a workflow and keep one analysis root?
 
-DYEC owns cluster lifecycle, supported headnode access, FSx layout, repository checkout, command launch, status capture, and export. The workflow manager inside the checked-out repository remains repository-owned. DYEC is not a dogma-locked workflow manager; it can run DayOA/Snakemake, nf-core/Nextflow, or another repository-managed engine when the run satisfies the same analysis-root and export contract.
+For this [paired release](../CONTRIBUTING.md#prepare-a-paired-release),
+set `DYEC_VERSION=26.0.0` and `DAYOA_TAG=24.0.0`. The public run reports
+are development commands. No completed validation runs are recorded.
 
-The durable output boundary is always:
+Choose a released catalog and a compatible workflow revision. DYEC owns the
+managed session, staging and storage binding. Daylily Omics Analysis (DayOA)
+owns the workflow and the `dy-r` wrapper. Use the workflow repository's
+own instructions for targets, data requirements and licensed dependencies.
 
-```text
-/fsx/analysis_results/<executing_entity>/<analysis_id>/
-```
+## Prepare a DayOA command
 
-That exact analysis directory is the `dyec export --source-path` boundary. Input DRAs under `/fsx/references`, `/fsx/control_data`, and `/fsx/run_dir_mounts` are read-oriented inputs and are not export sources.
+Use [catalog discovery](quickest_start.md) to select `COMMAND_ID` for
+`DYEC_VERSION`. Set `DAYOA_TAG` to the intended workflow release. Retain
+both versions in the run record. A catalog assessment can predate the
+workflow tag selected for the new analysis.
 
-## Common Contract
+For a managed DayOA run, set `INPUTS_JSON` to the absolute path of the
+complete `dayoa.analysis_inputs.v1` document. It carries the declared inputs,
+relationships, settings and provenance. The controller stages the document
+at `config/controller_analysis_units_inputs.json` within the selected
+checkout. Keep the recorded [input projection](sequencing_input_contract.md)
+with the analysis. A catalog row that declares a preparation step needs
+the output of that step. Do not infer inputs from the contents of a mount.
 
-Every manager should satisfy the same operational contract:
-
-| Requirement | Contract |
-|---|---|
-| Repository checkout | Use `dyec workflow launch`, `dyec samples run`, or `day-clone --repository <repo-key> --destination <analysis-id> --git-tag <ref>` so the checkout is under `/fsx/analysis_results/<executing_entity>/<analysis_id>/`. |
-| Inputs | Use staged sample manifests, `runs.tsv`, reference/control mounts, run mounts, or explicit manager-native input files. Do not copy large mounted run folders into the result tree. |
-| Outputs | Write manager logs, work state, reports, benchmarks, and final outputs below the analysis directory. |
-| Monitoring | Use `dyec workflow status` and `dyec workflow logs` for DYEC-launched sessions; use manager-native logs and read-only Slurm inspection for direct headnode launches. |
-| Export | Export the whole analysis directory with `dyec export`. Keep `fsx_export.yaml` as the mapping from FSx paths to S3 URIs. |
-| Failure behavior | Missing profiles, references, containers, credentials, licenses, or output paths must fail clearly. |
-| Cleanup | Remove local FSx analysis scratch only after export success and receipt verification. |
-
-## DayOA And Snakemake 7
-
-DayOA is the first-class Snakemake 7 execution-plane repository in the DYEC catalog. Catalog-backed sample launches use `dyec samples run`:
+Use the profile, region and cluster from the create record. Choose one
+analysis ID, owner and active cost center. In Bash, prepare the request for
+a managed DayOA row that uses the site's normal staging transport.
 
 ```bash
-dyec samples run "$ANALYSIS_SAMPLES" \
-  --command-id illumina_snv_alignstats \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --reference-s3-uri "$REF_S3_URI" \
-  --control-data-s3-uri "$CONTROL_DATA_S3_URI" \
-  --stage-s3-uri "$STAGE_S3_URI" \
-  --analysis-id "$ANALYSIS_ID" \
-  --executing-entity ubuntu \
-  --export-destination-s3-uri "$EXPORT_S3_URI" \
-  --export-trigger on-success \
+request=(
+  "${COMMAND_ID:?Select a DayOA command}"
+  --dyec-version "${DYEC_VERSION:?Select the DYEC release}"
+  --git-tag "${DAYOA_TAG:?Select the DayOA release}"
+  --profile "${AWS_PROFILE:?Select the profile}"
+  --region "${REGION:?Select the region}"
+  --cluster "${CLUSTER:?Select the cluster}"
+  --analysis-id "${ANALYSIS_ID:?Choose one analysis ID}"
+  --executing-entity "${EXECUTING_ENTITY:?Supply the owner}"
+  --cost-center "${COST_CENTER:?Supply an active cost center}"
+  --inputs-json "${INPUTS_JSON:?Supply the input document}"
   --dry-run
+)
+dyec --json catalog render "${request[@]}"
 ```
 
-Manual DayOA commands inside a headnode `tmux` session use the DayOA wrapper. Run setup commands separately:
+Render resolves the planned command without dispatching it. If the declared
+payload needs an S3 relay, specify the approved `--payload-staging-s3-uri`
+in this request. Keep the same option for the dry launch.
+
+## Dispatch the dry controller
+
+Use the same reviewed request. A dry launch starts a controller on the
+selected headnode and uses the existing cluster. Save the returned session,
+analysis root and checkout identity.
 
 ```bash
-source dyoainit
-dy-a slurm hg38_broad
-dy-r produce_alignstats -p -j 20 -k
+dyec --json catalog launch "${request[@]}"
 ```
 
-Agent/headnode workflow instructions must not invoke `snakemake` directly for DayOA. `dy-r` passes targets and flags through after applying DayOA profile setup.
+Read [status for that session](monitoring_and_troubleshooting.md). A
+native dry proof records an eligible terminal attempt with successful
+controller, DayOA and engine exits, and zero submitted jobs. Keep the
+attempt UUID and proof digest provided by the controller. Wait for
+`continuation_readiness.ready` on that attempt before continuing.
 
-## Other Snakemake Repositories
+## Continue the same checkout
 
-DYEC can host another Snakemake repository, including a Snakemake 8 repository, when the repository owns its own environment, profile, executor settings, and output layout.
+The live operation submits work. Use `dyec workflow launch` with the
+same profile, cluster, analysis ID, owner, activation settings, cost
+context and source pin. Keep the existing checkout and staged input file.
+Pass the exact live `--dy-command`, a single literal `dy-r` invocation
+derived by removing only the standalone `-n` from the dry command.
+For standard activation set `--genome` to the input's `settings.genome_build`.
 
-Minimum requirements:
-
-1. Add or select a repository catalog row for the project.
-2. Pin the repository ref.
-3. Ensure the repository owns its Snakemake environment and profile.
-4. Launch with a manager-native command that writes below the analysis root.
-5. Use `dyec export` on the completed analysis directory.
-
-Example command shape:
-
-```bash
-dyec workflow launch \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --analysis-id "$ANALYSIS_ID" \
-  --executing-entity ubuntu \
-  --repository my-snakemake-repo \
-  --git-tag "$PIPELINE_TAG" \
-  --no-default-activation \
-  --dy-command "<repo-owned launch command>"
-```
-
-The repository must fail hard if its workflow-manager version, executor plugin, container runtime, reference paths, or output directory are missing. Do not add runtime compatibility aliases to make one manager version look like another.
-
-## Nextflow And nf-core/Sarek
-
-Nextflow workflows can run on the same cluster and use the same export boundary. The catalog includes `daylily-sarek` with default ref `0.7.379`; that repository carries the nf-core/Sarek pipeline integration used for DYEC validation.
-
-Use this pattern when the Nextflow pipeline has manager-native inputs rather than DayOA `samples.tsv` and `units.tsv`:
-
-```bash
-day-clone --repository daylily-sarek --destination "$ANALYSIS_ID" --git-tag 0.7.379 --executing-entity ubuntu
-cd "/fsx/analysis_results/ubuntu/$ANALYSIS_ID/sarek"
-nextflow run . \
-  -profile daylily_ephemeral_cluster \
-  --input "/fsx/analysis_results/ubuntu/$ANALYSIS_ID/inputs/samplesheet.csv" \
-  --outdir "/fsx/analysis_results/ubuntu/$ANALYSIS_ID/sarek/results"
-```
-
-For direct Nextflow launches, `dyec workflow status` is not authoritative unless the command was launched by `dyec workflow launch`. Inspect `.nextflow.log`, `nextflow log`, the tmux pane, and read-only Slurm status. The active HG003 benchmark plan records that `nextflow` must be present or installed explicitly before nf-core/Sarek can run on a cluster.
-
-## Cromwell Or WDL
-
-Cromwell is not currently a first-class DYEC catalog manager. A Cromwell/WDL run can still be made compatible with DYEC if the repository or launch script explicitly satisfies the common contract:
+These options belong together on that invocation. Supply values from the
+dry result and retain one continuation UUID for the request.
 
 ```text
-/fsx/analysis_results/<executing_entity>/<analysis_id>/
-  cromwell/
-    cromwell.conf
-    workflow.wdl
-    inputs.json
-    metadata.json
-    executions/
-    outputs/
+--reuse-existing-analysis-dir
+--input-contract none
+--no-input-staging
+--reuse-local-git-ref
+--reuse-local-git-commit <checkout commit from the dry attempt>
+--continue-from-dry-attempt <dry attempt UUID>
+--expect-dry-proof-sha256 <native proof digest>
+--continuation-id <retained request UUID>
 ```
 
-Minimum requirements before treating Cromwell as supported:
+Do not pass a second `--inputs-json` to the continuation. The literal
+workflow command still refers to the staged input file. Keep cache-release
+selection consistent across attempts. A different terminal session can use
+the same analysis root. Changed source, settings or input bindings need a
+new dry plan. After an interrupted launch, reconcile the original intent
+instead of creating another analysis.
 
-- pin the Cromwell jar or container image
-- write backend, temp, metadata, and final output paths below the analysis directory
-- use explicit reference and input paths from mounted DYEC locations
-- record Cromwell metadata under the analysis directory
-- prove export maps all required outputs through `fsx_export.yaml`
-- add catalog/model/tests before advertising a Cromwell command as blessed
+## Other workflow managers
 
-Until those requirements are implemented, document Cromwell runs as manager-native direct headnode runs, not as catalog-backed production commands.
-
-## Export And Cleanup
-
-The manager does not change export semantics:
-
-```bash
-dyec export \
-  --profile "$AWS_PROFILE" \
-  --region "$REGION" \
-  --cluster "$CLUSTER_NAME" \
-  --source-path "/fsx/analysis_results/$EXECUTING_ENTITY/$ANALYSIS_ID" \
-  --destination-s3-uri "$EXPORT_S3_URI" \
-  --output-dir "$EXPORT_DIR"
-```
-
-After export, inspect `fsx_export.yaml` and verify the expected manager-specific outputs in S3. Only then remove the local analysis directory or rely on `--delete-on-export-success`.
+Use each manager's documented entry point with an explicitly selected
+repository, release, runtime and output location. Keep native records for
+that engine. The [Nextflow integration guide](running_nextflow_workflows.md)
+explains which parts of this process remain shared.

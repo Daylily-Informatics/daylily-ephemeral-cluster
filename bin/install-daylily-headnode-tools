@@ -7,7 +7,7 @@ Usage: install-daylily-headnode-tools [-h|--help]
 
 Installs a small set of Daylily helper assets on a ParallelCluster head node:
   - Copies daylily CLI config files into ~/.config/daylily
-  - Installs the `day-clone` helper into ~/.local/bin
+  - Installs `day-clone`, `sq`, and `sqq` helpers into ~/.local/bin
   - Writes a managed bootstrap file that loads the DAY-EC shell context for fresh login shells
 
 This script is safe to run from any working directory as long as the
@@ -21,23 +21,15 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 resolve_daylily_res_dir() {
-    if [[ -n "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
-        echo "${DAYLILY_EC_RESOURCES_DIR}"
-        return 0
+    if [[ -z "${DAYLILY_EC_RESOURCES_DIR:-}" ]]; then
+        echo "Error: DAYLILY_EC_RESOURCES_DIR is required. Source ./activate first." >&2
+        return 1
     fi
-    local script_dir repo_root
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    repo_root="$(cd "${script_dir}/.." && pwd)"
-    if [[ -d "${repo_root}/config" && -d "${repo_root}/bin" ]]; then
-        echo "${repo_root}"
-        return 0
+    if [[ ! -d "${DAYLILY_EC_RESOURCES_DIR}" ]]; then
+        echo "Error: DAYLILY_EC_RESOURCES_DIR is not a directory: ${DAYLILY_EC_RESOURCES_DIR}" >&2
+        return 1
     fi
-    if command -v daylily-ec >/dev/null 2>&1; then
-        daylily-ec resources-dir
-        return 0
-    fi
-    echo "Error: could not resolve Daylily resources dir. Set DAYLILY_EC_RESOURCES_DIR or install daylily-ephemeral-cluster." >&2
-    return 1
+    echo "${DAYLILY_EC_RESOURCES_DIR}"
 }
 
 write_login_bootstrap() {
@@ -45,9 +37,14 @@ write_login_bootstrap() {
 
     cat >"$bootstrap_file" <<'EOF'
 # Managed by install-daylily-headnode-tools. Source this file from shell startup.
+if [ -f "$HOME/.config/daylily/headnode-configure.in-progress" ] && [ "${DAYLILY_EC_CONFIGURE_ACTIVE:-0}" != "1" ]; then
+    echo "DAY-EC is under headnode configure maintenance; retry after configure completes." >&2
+    return 1
+fi
 repo_root="$HOME/projects/daylily-ephemeral-cluster"
 activate_script="$repo_root/activate"
 user_bin_dir="$HOME/.local/bin"
+global_config="$HOME/.config/daylily/daylily_cli_global.yaml"
 
 stty -ixon -ixoff 2>/dev/null || true
 
@@ -56,7 +53,7 @@ case ":$PATH:" in
     *) export PATH="${user_bin_dir}:$PATH" ;;
 esac
 
-if [[ "${DAYLILY_EC_HEADNODE_BOOTSTRAPPED:-0}" != "1" ]]; then
+if [[ "${DAYLILY_EC_HEADNODE_BOOTSTRAPPED:-0}" != "1" || "${CONDA_DEFAULT_ENV:-}" != "DAY-EC" ]]; then
     if [[ ! -f "$activate_script" ]]; then
         echo "Error: missing Daylily activate script at $activate_script" >&2
         return 1
@@ -72,16 +69,47 @@ if [[ "${DAYLILY_EC_HEADNODE_BOOTSTRAPPED:-0}" != "1" ]]; then
         }
     fi
 
-    if ! command -v daylily-ec >/dev/null 2>&1; then
-        echo "Error: daylily-ec is not available after sourcing $activate_script" >&2
+    if ! command -v dyec >/dev/null 2>&1; then
+        echo "Error: dyec is not available after sourcing $activate_script" >&2
         return 1
     fi
 
-    eval "$(daylily-ec headnode init --emit-shell --non-interactive --skip-project-check)"
+    eval "$(dyec headnode init --emit-shell --non-interactive --skip-cluster-budget-check)"
     DAYLILY_EC_HEADNODE_BOOTSTRAPPED=1
 fi
 
-unset repo_root activate_script user_bin_dir
+sentieon_license_endpoint="$(python3 - "$global_config" <<'PY'
+from pathlib import Path
+import sys
+
+import yaml
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(f"Error: missing Daylily global config: {path}")
+payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+daylily = payload.get("daylily") or {}
+if "sentieon_lic_path" in daylily:
+    raise SystemExit(
+        f"Error: legacy daylily.sentieon_lic_path is forbidden in {path}; "
+        "configure daylily.sentieon_license instead"
+    )
+license_config = daylily.get("sentieon_license")
+if not isinstance(license_config, dict):
+    raise SystemExit(f"Error: daylily.sentieon_license must be a mapping in {path}")
+if license_config.get("mode") != "server":
+    raise SystemExit(f"Error: daylily.sentieon_license.mode must be server in {path}")
+endpoint = str(license_config.get("endpoint") or "").strip()
+if not endpoint:
+    raise SystemExit(
+        f"Error: daylily.sentieon_license.endpoint must be set in {path}"
+    )
+print(endpoint)
+PY
+)" || return 1
+export SENTIEON_LICENSE="$sentieon_license_endpoint"
+
+unset repo_root activate_script user_bin_dir global_config sentieon_license_endpoint
 EOF
     chmod 0644 "$bootstrap_file"
 }
@@ -114,8 +142,10 @@ while True:
     parts.append(text[cursor:start_idx])
     end_idx = text.find(end, start_idx)
     if end_idx == -1:
-        cursor = len(text)
-        break
+        raise SystemExit(f"Unterminated managed bootstrap block in {target}; refusing to truncate user content")
+    next_start = text.find(start, start_idx + len(start))
+    if next_start != -1 and next_start < end_idx:
+        raise SystemExit(f"Nested managed bootstrap block in {target}; refusing to rewrite")
     cursor = end_idx + len(end)
     if cursor < len(text) and text[cursor] == "\n":
         cursor += 1
@@ -140,6 +170,48 @@ target.write_text(rendered, encoding="utf-8")
 PY
 }
 
+ensure_python_yaml() {
+    if python3 - <<'PY' >/dev/null 2>&1
+import yaml
+PY
+    then
+        return 0
+    fi
+    python3 -m pip install --user PyYAML
+    python3 - <<'PY' >/dev/null
+import yaml
+PY
+}
+
+validate_sentieon_license_config() {
+    local config_path="$1"
+    python3 - "$config_path" <<'PY'
+from pathlib import Path
+import sys
+
+import yaml
+
+path = Path(sys.argv[1])
+payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+daylily = payload.get("daylily") or {}
+if "sentieon_lic_path" in daylily:
+    raise SystemExit(
+        f"Error: legacy daylily.sentieon_lic_path is forbidden in {path}; "
+        "configure daylily.sentieon_license instead"
+    )
+license_config = daylily.get("sentieon_license")
+if not isinstance(license_config, dict):
+    raise SystemExit(f"Error: daylily.sentieon_license must be a mapping in {path}")
+if license_config.get("mode") != "server":
+    raise SystemExit(f"Error: daylily.sentieon_license.mode must be server in {path}")
+endpoint = str(license_config.get("endpoint") or "").strip()
+if not endpoint:
+    raise SystemExit(
+        f"Error: daylily.sentieon_license.endpoint must be set in {path}"
+    )
+PY
+}
+
 REPO_ROOT="$(resolve_daylily_res_dir)" || exit 1
 CONFIG_SOURCE_DIR="$REPO_ROOT/config"
 TARGET_CONFIG_DIR="$HOME/.config/daylily"
@@ -149,12 +221,67 @@ CLUSTER_CONFIG_PATH="${DAYLILY_EC_CLUSTER_CONFIG_PATH:-/opt/parallelcluster/shar
 
 mkdir -p "$TARGET_CONFIG_DIR" "$USER_BIN_DIR"
 
-cp "$CONFIG_SOURCE_DIR/daylily_cli_global.yaml" "$TARGET_CONFIG_DIR/daylily_cli_global.yaml"
+ensure_python_yaml
+
+python3 - "$CONFIG_SOURCE_DIR/daylily_cli_global.yaml" "$TARGET_CONFIG_DIR/daylily_cli_global.yaml" "$CLUSTER_CONFIG_PATH" <<'DYEC_RESULTS_GLOBAL'
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import yaml
+
+source, target, cluster_config = map(Path, sys.argv[1:])
+config = yaml.safe_load(source.read_text())
+config["daylily"]["analysis_results_bucket"] = os.environ["DAYLILY_RESULTS_BUCKET"]
+if isinstance(config["daylily"].get("sentieon_license"), dict):
+    config["daylily"]["sentieon_license"]["endpoint"] = os.environ["DAYLILY_LICENSE_ENDPOINT"]
+config["daylily"]["git_ephemeral_cluster_repo"] = os.environ["DAYLILY_CONTROLLER_REPOSITORY"]
+cluster = yaml.safe_load(cluster_config.read_text())
+tags = {tag["Key"]: tag["Value"] for tag in cluster.get("Tags", [])}
+generation = tags.get("dyec:analysis-results-storage")
+binding_path = Path("/etc/daylily/analysis-results-binding.json")
+associations = [assoc for storage in cluster.get("SharedStorage", [])
+                for assoc in storage.get("FsxLustreSettings", {}).get("DataRepositoryAssociations", [])
+                if assoc.get("Name") == "analysis-results"]
+if generation == "mirror-v1":
+    if len(associations) != 1:
+        raise SystemExit("Mirror generation requires one analysis-results DRA in the cluster configuration.")
+    binding = json.loads(binding_path.read_text())
+    dra = associations[0]
+    if (binding.get("schema_version") != "dyec.analysis_results_binding.v1"
+            or binding.get("cluster_name") != tags.get("aws-parallelcluster-clustername")
+            or binding.get("fsx_path") != "/fsx" + dra["FileSystemPath"]
+            or binding.get("s3_uri") != dra["DataRepositoryPath"]):
+        raise SystemExit("Installed results binding does not match this cluster configuration.")
+    if binding["s3_uri"].split("/", 3)[2] != config["daylily"]["analysis_results_bucket"]:
+        raise SystemExit("The configured results bucket differs from the installed cluster binding.")
+    config["daylily"]["analysis_results_storage"] = generation
+    config["daylily"]["analysis_root"] = binding["fsx_path"]
+elif generation is not None or associations or binding_path.exists():
+    raise SystemExit("Results DRA, generation tag, and installed binding are inconsistent.")
+with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as output:
+    yaml.safe_dump(config, output, sort_keys=False)
+os.replace(output.name, target)
+DYEC_RESULTS_GLOBAL
+validate_sentieon_license_config "$TARGET_CONFIG_DIR/daylily_cli_global.yaml"
 cp "$CONFIG_SOURCE_DIR/daylily_pipeline_command_catalog.yaml" "$TARGET_CONFIG_DIR/daylily_pipeline_command_catalog.yaml"
+install -m 0644 "$CONFIG_SOURCE_DIR/github_known_hosts" "$TARGET_CONFIG_DIR/github_known_hosts"
 ln -sfn daylily_pipeline_command_catalog.yaml "$TARGET_CONFIG_DIR/daylily_available_repositories.yaml"
 
-install -m 0755 "$REPO_ROOT/bin/headnode_utils/day-clone" "$USER_BIN_DIR/day-clone"
+# Install the account's canonical DYEC interpreter regardless of the caller's active DayOA environment.
+day_clone_temp="$(mktemp "$USER_BIN_DIR/.day-clone.XXXXXX")"
+{
+    printf '#!%s/miniconda3/envs/DAY-EC/bin/python\n' "$HOME"
+    tail -n +2 "$REPO_ROOT/bin/headnode_utils/day-clone"
+} > "$day_clone_temp"
+chmod 0755 "$day_clone_temp"
+mv -f "$day_clone_temp" "$USER_BIN_DIR/day-clone"
 echo "day-clone installed to $USER_BIN_DIR/day-clone"
+install -m 0755 "$REPO_ROOT/bin/headnode_utils/sqq" "$USER_BIN_DIR/sqq"
+install -m 0755 "$REPO_ROOT/bin/headnode_utils/sq" "$USER_BIN_DIR/sq"
+echo "sq and sqq installed to $USER_BIN_DIR"
 
 cd "$REPO_ROOT"
 "$REPO_ROOT/bin/install_miniconda"
@@ -163,13 +290,32 @@ write_login_bootstrap "$BOOTSTRAP_FILE"
 install_managed_login_block "$HOME/.bashrc" "$BOOTSTRAP_FILE"
 install_managed_login_block "$HOME/.bash_profile" "$BOOTSTRAP_FILE"
 
-reference_storage_bucket_name="$(grep -m1 -oE 's3://[^[:space:]]+' "$CLUSTER_CONFIG_PATH" | sed -E 's#^s3://([^/]+).*$#\1#')"
-if [[ -z "$reference_storage_bucket_name" ]]; then
-    echo "Error: could not determine reference storage from $CLUSTER_CONFIG_PATH" >&2
-    exit 1
-fi
-reference_s3_uri="s3://${reference_storage_bucket_name}"
-python3 - "$REPO_ROOT/etc/analysis_samples_template.tsv" "$reference_s3_uri" <<'PY'
+reference_s3_uri="$(python3 - "$CLUSTER_CONFIG_PATH" <<'REFERENCE_DRA'
+import sys
+from pathlib import Path
+import yaml
+
+text = Path(sys.argv[1]).read_text()
+cluster = yaml.safe_load(text)
+tags = {tag["Key"]: tag["Value"] for tag in cluster.get("Tags", [])}
+if "dyec:analysis-results-storage" not in tags:
+    # Historical configurations selected the reference bucket from the first S3 URI.
+    import re
+    match = re.search(r"s3://([^/\s]+)", text)
+    if not match:
+        raise SystemExit("Historical cluster configuration lacks its reference storage bucket.")
+    print("s3://" + match.group(1))
+    sys.exit(0)
+references = [dra["DataRepositoryPath"] for storage in cluster["SharedStorage"]
+              for dra in storage.get("FsxLustreSettings", {}).get("DataRepositoryAssociations", [])
+              if dra["FileSystemPath"].rstrip("/") == "/references"]
+if len(references) != 1 or not references[0].startswith("s3://"):
+    raise SystemExit("Expected one reference-data S3 association in the cluster configuration.")
+print(references[0].rstrip("/"))
+REFERENCE_DRA
+)"
+install -m 0644 "$REPO_ROOT/etc/analysis_samples_template.tsv" "$TARGET_CONFIG_DIR/analysis_samples_template.tsv"
+python3 - "$TARGET_CONFIG_DIR/analysis_samples_template.tsv" "$reference_s3_uri" <<'PY'
 from pathlib import Path
 import sys
 
