@@ -757,7 +757,7 @@ def create_staged_prefix_mount(
 
 
 def headnode_visible_path(path: str) -> str:
-    if path == "/data" or path.startswith("/data/"):
+    if path in {"/data", "/fsx/data"} or path.startswith(("/data/", "/fsx/data/")):
         raise CommandError("The /fsx/data namespace is not supported; use explicit role roots.")
     reject_retired_stage_path(path)
     return path
@@ -1078,7 +1078,7 @@ def build_reference_uri(path: str, reference_s3_uri: str | S3RoleUris) -> str:
         raise CommandError(
             f"Mounted run-directory paths are not static role-bucket objects: {path}"
         )
-    if path == "/data" or path.startswith("/data/"):
+    if path in {"/data", "/fsx/data"} or path.startswith(("/data/", "/fsx/data/")):
         raise CommandError("The /fsx/data namespace is not supported; use explicit role roots.")
     if path == "/fsx/runtime_assets" or path.startswith("/fsx/runtime_assets/"):
         raise CommandError(

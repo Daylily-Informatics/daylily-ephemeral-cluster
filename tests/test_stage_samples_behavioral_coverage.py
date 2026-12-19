@@ -850,52 +850,17 @@ def test_precheck_manifest_header_and_row_failures(tmp_path, monkeypatch):
         m.load_manifest_rows(unknown, reference_s3_uri="s3://ref", aws_env={}, debug=False)
 
 
-def test_main_precheck_and_config_only_control_flow(tmp_path, monkeypatch, capsys):
-    manifest = tmp_path / "manifest.tsv"
-    manifest.write_text("header\n", encoding="utf-8")
-    stage = m.StagePaths(
-        "/fsx/staging/external", "remote_stage_stamp", "/fsx/staging/external/x", "s3://stage/x"
-    )
-    args = SimpleNamespace(
-        analysis_samples=str(manifest),
-        profile="daylily",
-        region="us-west-2",
-        reference_s3_uri="s3://ref",
-        control_data_s3_uri="s3://control",
-        stage_s3_uri="s3://stage",
-        fsx_s3_uri_map=[],
-        stage_target=m.ACTIVE_EXTERNAL_STAGE_ROOT,
-        run_metric_staging=[],
-        debug=False,
-        precheck_only=True,
-        config_only=False,
-        config_dir=None,
-        cluster_name=None,
-        fsx_file_system_id=None,
-        staging_mount_timeout_seconds=60,
-        manifest_contract="dayoa12",
-    )
-    monkeypatch.setattr(m, "parse_args", lambda argv: args)
-    monkeypatch.setattr(m, "build_stage_paths", lambda *a, **k: stage)
-    monkeypatch.setattr(
-        m,
-        "precheck_manifest",
-        lambda *a, **k: (m.PrecheckReport(1, 1, 1, 0, ()), []),
-    )
-    monkeypatch.setattr(m, "precheck_run_metrics", lambda *a, **k: [])
-    assert m.main([]) == 0
-    assert "Precheck passed" in capsys.readouterr().out
+@pytest.mark.parametrize("flag", ["--precheck-only", "--config-only"])
+def test_retired_tsv_modes_require_json_before_reading(flag, tmp_path, monkeypatch, capsys):
+    def forbid(*args, **kwargs):
+        pytest.fail("retired invocation reached source handling")
 
-    monkeypatch.setattr(
-        m,
-        "precheck_manifest",
-        lambda *a, **k: (
-            m.PrecheckReport(1, 1, 0, 0, (m.PrecheckIssue(2, "s", "r", "f", "", "bad"),)),
-            [],
-        ),
-    )
-    assert m.main([]) == 1
-    assert "Precheck failed" in capsys.readouterr().err
+    monkeypatch.setattr(m, "precheck_manifest", forbid)
+    monkeypatch.setattr(m, "stage_run_metrics", forbid)
+    assert m.main([str(tmp_path / "manifest.tsv"), flag]) == 2
+    err = capsys.readouterr().err
+    assert "dayoa.analysis_inputs.v1" in err
+    assert "--inputs-json" in err
 
 
 def test_multi_lane_staging_success_and_second_mate_failure_cleanup(monkeypatch):
@@ -1054,82 +1019,26 @@ def test_manifest_mode_detection_rejects_mixed_and_empty_inputs(tmp_path):
         m.detect_manifest_data_modes(unknown)
 
 
-def test_main_remote_success_and_config_only_rejections(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("options", [[], ["--config-only", "--run-metric-staging", "run:ILLUMINA:file.fofn"]])
+def test_retired_remote_cli_never_copies_or_mounts(tmp_path, monkeypatch, capsys, options):
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text("header\n", encoding="utf-8")
-    stage = m.StagePaths(
-        "/fsx/staging/staged_external_sequencing_data",
-        "remote_stage_stamp",
-        "/fsx/staging/staged_external_sequencing_data/x",
-        "s3://stage/x",
-    )
-    args = SimpleNamespace(
-        analysis_samples=str(manifest),
-        profile="daylily",
-        region="us-west-2",
-        reference_s3_uri="s3://ref",
-        control_data_s3_uri="s3://control",
-        stage_s3_uri="s3://stage",
-        fsx_s3_uri_map=[],
-        stage_target=m.ACTIVE_EXTERNAL_STAGE_ROOT,
-        run_metric_staging=[],
-        debug=False,
-        precheck_only=False,
-        config_only=False,
-        config_dir=str(tmp_path / "config"),
-        cluster_name="cluster",
-        fsx_file_system_id=None,
-        staging_mount_timeout_seconds=60,
-        manifest_contract="dayoa12",
-    )
-    monkeypatch.setattr(m, "parse_args", lambda argv: args)
-    monkeypatch.setattr(m, "build_stage_paths", lambda *a, **k: stage)
-    monkeypatch.setattr(
-        m, "precheck_manifest", lambda *a, **k: (m.PrecheckReport(1, 1, 0, 0, ()), [])
-    )
-    monkeypatch.setattr(m, "precheck_run_metrics", lambda *a, **k: [])
-    monkeypatch.setattr(m, "ensure_remote_stage_writable", lambda *a, **k: None)
-    monkeypatch.setattr(
-        m, "process_samples", lambda *a, **k: ([], [], [stage.remote_fsx_stage + "/file"], [])
-    )
-    monkeypatch.setattr(m, "stage_run_metrics", lambda *a, **k: [])
-    copies = []
-    monkeypatch.setattr(m, "aws_copy", lambda *a, **k: copies.append(a))
-    monkeypatch.setattr(
-        m,
-        "create_staged_prefix_mount",
-        lambda *a, **k: SimpleNamespace(association_id="dra", lifecycle="AVAILABLE"),
-    )
-    assert m.main([]) == 0
-    output = capsys.readouterr().out
-    assert "Remote staging completed successfully" in output
-    assert "Staging DRA: dra" in output
-    assert len(copies) == 3
 
-    args.config_only = True
-    args.run_metric_staging = ["run:ILLUMINA:file.fofn"]
-    monkeypatch.setattr(m, "parse_run_metric_staging_specs", lambda values: [object()])
-    monkeypatch.setattr(m, "precheck_run_metrics", lambda *a, **k: [])
-    assert m.main([]) == 1
-    assert "--config-only cannot be used" in capsys.readouterr().err
+    def forbid(*args, **kwargs):
+        pytest.fail("retired invocation attempted a remote operation")
 
-    args.run_metric_staging = []
-    stage_data_row = SimpleNamespace(
-        row_number=2, staging=SimpleNamespace(stage_directive="stage_data")
-    )
-    monkeypatch.setattr(m, "parse_run_metric_staging_specs", lambda values: [])
-    monkeypatch.setattr(
-        m, "precheck_manifest", lambda *a, **k: (m.PrecheckReport(1, 1, 0, 0, ()), [stage_data_row])
-    )
-    assert m.main([]) == 1
-    assert "stage_data rows" in capsys.readouterr().err
+    for operation in ("aws_copy", "create_staged_prefix_mount", "ensure_remote_stage_writable"):
+        monkeypatch.setattr(m, operation, forbid)
+    assert m.main([str(manifest), *options]) == 2
+    captured = capsys.readouterr()
+    assert "multi-TSV sample staging interface has been removed" in captured.err
+    assert "Remote staging completed successfully" not in captured.out
 
 
-def test_main_rejects_missing_manifest(monkeypatch, tmp_path):
-    args = SimpleNamespace(analysis_samples=str(tmp_path / "missing.tsv"))
-    monkeypatch.setattr(m, "parse_args", lambda argv: args)
-    with pytest.raises(m.CommandError, match="not found"):
-        m.main([])
+def test_missing_manifest_ingestion_fails(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        m.precheck_manifest(tmp_path / "missing.tsv", reference_s3_uri="s3://ref",
+                            aws_env={}, debug=False)
 
 
 def test_process_samples_merges_two_illumina_lanes_once(monkeypatch, tmp_path):

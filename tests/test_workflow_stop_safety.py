@@ -83,11 +83,13 @@ def test_graceful_stop_never_escalates(monkeypatch, capsys, tmp_path, force, fin
         "status_attempt_id": "00000000-0000-4000-8000-333333333333",
     }
     if refusal == "foreign-attempt":
-        target["status_attempt_id"] = "00000000-0000-4000-8000-333333333333"
+        target["status_attempt_id"] = "00000000-0000-4000-8000-444444444444"
     if refusal == "native-pid-mismatch":
         target["pid"] = 4243
     target_path = Path("/home/ubuntu/daylily-runs/sess-1/controller_target.json")
     original_is_file, original_read_text = Path.is_file, Path.read_text
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: False if path == target_path else original_is_symlink(path))
     monkeypatch.setattr(Path, "is_file", lambda path: True if path == target_path else original_is_file(path))
     monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs:
                         json.dumps(target) if path == target_path else original_read_text(path, *args, **kwargs))

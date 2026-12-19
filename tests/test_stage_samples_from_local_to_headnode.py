@@ -94,7 +94,25 @@ def test_build_stage_paths_uses_stage_s3_uri_as_exact_s3_root(
 
 def _write_manifest(tmp_path: Path, header: str, rows: list[str]) -> Path:
     path = tmp_path / "analysis_samples.tsv"
-    path.write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    # The stage fixtures use local research specimens, with no registered EUIDs.
+    fields = header.split("\t")
+    specimen_fields = {
+        "SPECIMEN_ID": "specimen", "SPECIMEN_TYPE": "gdna",
+        "SPECIMEN_EUID": "", "SAMPLE_EUID": "", "LIBRARY_EUID": "",
+        "ANALYSIS_UNIT_UID": "", "ORDER_TYPE": "research",
+        "SAMPLEUSE": "research", "SAMPLECLASS": "research",
+        "SAMPLESOURCE": "blood", "BIOLOGICAL_SEX": "unknown",
+    }
+    extras = [field for field in specimen_fields if field not in fields]
+    lines = ["\t".join([*fields, *extras])]
+    for row in rows:
+        values = row.split("\t")
+        sample = dict(zip(fields, values)).get("SAMPLEID", "")
+        lines.append("\t".join([*values, *(
+            f"specimen_{sample}" if field == "SPECIMEN_ID" else specimen_fields[field]
+            for field in extras
+        )]))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
@@ -144,7 +162,7 @@ def _process_samples(
     )
 
 
-def test_main_config_only_writes_local_configs_without_remote_stage(
+def test_retired_config_only_cannot_publish_local_or_remote_data(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -158,7 +176,7 @@ def test_main_config_only_writes_local_configs_without_remote_stage(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLESOURCE",
                 "SAMPLECLASS",
@@ -243,16 +261,12 @@ def test_main_config_only_writes_local_configs_without_remote_stage(
         ]
     )
 
-    assert rc == 0
-    generated = sorted(config_dir.glob("*_*.tsv"))
-    assert [path.name.rsplit("_", 1)[-1] for path in generated] == ["samples.tsv", "units.tsv"]
-    assert "/fsx/references/genomic_data/organism_reads_slim" in generated[1].read_text(
-        encoding="utf-8"
-    )
-    out = capsys.readouterr().out
-    assert "Generated configuration files:" in out
-    assert "samples.tsv ->" in out
-    assert "units.tsv   ->" in out
+    assert rc == 2
+    assert not config_dir.exists()
+    err = capsys.readouterr().err
+    assert "multi-TSV sample staging interface has been removed" in err
+    assert "--inputs-json" in err
+    assert "controller_analysis_units_inputs.json" in err
 
 
 def test_main_config_only_rejects_stage_data_rows(
@@ -265,7 +279,7 @@ def test_main_config_only_rejects_stage_data_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -319,8 +333,8 @@ def test_main_config_only_rejects_stage_data_rows(
         ]
     )
 
-    assert rc == 1
-    assert "stage_data rows: [2]" in capsys.readouterr().err
+    assert rc == 2
+    assert "multi-TSV sample staging interface has been removed" in capsys.readouterr().err
 
 
 def test_headnode_visible_path_rejects_legacy_data_prefix() -> None:
@@ -447,7 +461,7 @@ def test_process_samples_requires_prechecked_rows(tmp_path: Path) -> None:
         )
 
 
-def test_process_samples_emits_dayoa_compatible_legacy_ilmn_rows(
+def test_process_samples_emits_dayoa_illumina_sample_and_library_rows(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -456,7 +470,7 @@ def test_process_samples_emits_dayoa_compatible_legacy_ilmn_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -465,8 +479,8 @@ def test_process_samples_emits_dayoa_compatible_legacy_ilmn_rows(
                 "LANE",
                 "SEQBC_ID",
                 "PATH_TO_CONCORDANCE_DATA_DIR",
-                "R1_FQ",
-                "R2_FQ",
+                "ILMN_R1_FQ",
+                "ILMN_R2_FQ",
                 "STAGE_DIRECTIVE",
                 "STAGE_TARGET",
                 "SUBSAMPLE_PCT",
@@ -522,28 +536,34 @@ def test_process_samples_emits_dayoa_compatible_legacy_ilmn_rows(
         _stage_paths(),
     )
 
-    assert module.ILMN_TRIM_READ_LENGTH in module.UNITS_HEADER
-    assert module.ROCHE_BAM in module.UNITS_HEADER
-    assert module.LONGREADTRIM_READ_LENGTH in module.UNITS_HEADER
+    assert module.ILMN_TRIM_READ_LENGTH in module.LIBRARIES_HEADER
+    assert module.ROCHE_BAM in module.LIBRARIES_HEADER
+    assert module.LONGREADTRIM_READ_LENGTH in module.LIBRARIES_HEADER
     assert run_ids == ["R0"]
     assert created_files == [
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/R0_HG002-NOVASEQ-PCR-FREE-blood-x0p1_S1_0/HG002_0.1x_R1.fastq.gz",
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/R0_HG002-NOVASEQ-PCR-FREE-blood-x0p1_S1_0/HG002_0.1x_R2.fastq.gz",
     ]
+    specimens = module.build_specimens_rows(_prechecked_rows(monkeypatch, analysis_samples))
+    assert specimens[0]["SPECIMEN_ID"] == "specimen_HG002"
+    assert specimens[0]["SAMPLESOURCE"] == "blood"
+    assert specimens[0]["N_X"] == specimens[0]["N_Y"] == "1"
     assert samples_rows == [
         {
             "SAMPLEID": "HG002",
-            "SAMPLESOURCE": "blood",
+            "SAMPLE_EUID": "",
+            "SPECIMEN_ID": "specimen_HG002",
+            "SAMPLEUSE": "research",
+            "ORDER_TYPE": "research",
+            "IDDNA_UID": "",
+            "SAMPLE_COMMENT": "",
             "SAMPLECLASS": "research",
-            "BIOLOGICAL_SEX": "male",
             "CONCORDANCE_CONTROL_PATH": "/fsx/control_data/genomic_data/organism_annotations/H_sapiens/hg38/controls/giab/snv/v4.2.1/HG002/",
             "IS_POSITIVE_CONTROL": "false",
             "IS_NEGATIVE_CONTROL": "false",
             "SAMPLE_TYPE": "blood",
             "TUM_NRM_SAMPLEID_MATCH": "na",
             "EXTERNAL_SAMPLE_ID": "HG002",
-            "N_X": "1",
-            "N_Y": "1",
             "TRUTH_DATA_DIR": "/fsx/control_data/genomic_data/organism_annotations/H_sapiens/hg38/controls/giab/snv/v4.2.1/HG002/",
         }
     ]
@@ -559,7 +579,7 @@ def test_process_samples_emits_dayoa_compatible_legacy_ilmn_rows(
     assert units_row["SEQ_PLATFORM"] == "NOVASEQ"
     assert units_row["ILMN_R1_PATH"].endswith("HG002_0.1x_R1.fastq.gz")
     assert units_row["ILMN_R2_PATH"].endswith("HG002_0.1x_R2.fastq.gz")
-    assert units_row["SAMPLEUSE"] == "sample"
+    assert "SAMPLEUSE" not in units_row
     assert units_row["BWA_KMER"] == "19"
     assert units_row["ONT_CRAM"] == ""
     assert units_row["PB_BAM"] == ""
@@ -577,7 +597,7 @@ def test_process_samples_emits_comma_separated_ilmn_unit_paths(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -646,7 +666,6 @@ def test_process_samples_emits_comma_separated_ilmn_unit_paths(
 
     assert run_ids == ["MULTILANE"]
     assert len(created_files) == 6
-    module.normalise_units_paths(units_rows)
     units_row = units_rows[0]
     assert units_row["ILMN_R1_PATH"] == ",".join(
         [
@@ -675,7 +694,7 @@ def test_precheck_rejects_mismatched_comma_separated_ilmn_counts(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -729,7 +748,7 @@ def test_precheck_rejects_out_of_order_comma_separated_ilmn_pairs(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -783,7 +802,7 @@ def test_process_samples_emits_complete_genomics_fastq_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -856,7 +875,7 @@ def test_process_samples_maps_complete_genomics_mgi_vendor_for_dayoa(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -921,7 +940,7 @@ def test_process_samples_rejects_incomplete_complete_genomics_fastq_pair(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -975,7 +994,7 @@ def test_process_samples_rejects_duplicate_multi_lane_fastq_pairs(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -984,8 +1003,8 @@ def test_process_samples_rejects_duplicate_multi_lane_fastq_pairs(
                 "LANE",
                 "SEQBC_ID",
                 "PATH_TO_CONCORDANCE_DATA_DIR",
-                "R1_FQ",
-                "R2_FQ",
+                "ILMN_R1_FQ",
+                "ILMN_R2_FQ",
                 "STAGE_DIRECTIVE",
                 "SUBSAMPLE_PCT",
                 "IS_POS_CTRL",
@@ -1068,7 +1087,7 @@ def test_process_samples_emits_ultima_cram_unit_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1081,6 +1100,7 @@ def test_process_samples_emits_ultima_cram_unit_rows(
                 "ULTIMA_CRAM_ALIGNER",
                 "ULTIMA_CRAM_SNV_CALLER",
                 "DEEP_MODEL",
+                "SAMPLEUSE",
                 "IS_POS_CTRL",
                 "IS_NEG_CTRL",
                 "N_X",
@@ -1105,6 +1125,7 @@ def test_process_samples_emits_ultima_cram_unit_rows(
                     "ug",
                     "ug",
                     "WGS",
+                    "posControl",
                     "true",
                     "false",
                     "1",
@@ -1138,7 +1159,7 @@ def test_process_samples_emits_ultima_cram_unit_rows(
     assert units_row["SEQ_VENDOR"] == "UG"
     assert units_row["SEQ_PLATFORM"] == "ULTIMA"
     assert units_row["SUBSAMPLE_PCT"] == "na"
-    assert units_row["SAMPLEUSE"] == "posControl"
+    assert samples_rows[0]["SAMPLEUSE"] == "posControl"
     assert units_row["BWA_KMER"] == "19"
     assert units_row["DEEP_MODEL"] == "WGS"
     assert (
@@ -1158,7 +1179,7 @@ def test_process_samples_emits_ont_cram_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1236,7 +1257,7 @@ def test_process_samples_mounted_readonly_preserves_fastq_paths_without_copying(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1307,7 +1328,7 @@ def test_process_samples_mounted_readonly_preserves_cram_paths_without_copying(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1370,7 +1391,7 @@ def test_process_samples_mounted_readonly_preserves_cram_paths_without_copying(
 def _ont_prefix() -> str:
     return (
         "s3://example-sequencing/basecalls/daylily/test-site/test-site/2026/"
-        "EXAMPLE_RUN/FC1/EXAMPLE_RUN/"
+        "20000101_ONT_EXAMPLE/FC1/20000101_ONT_EXAMPLE/"
         "fastq_pass/barcode03/"
     )
 
@@ -1378,7 +1399,7 @@ def _ont_prefix() -> str:
 def _ont_run_root() -> str:
     return (
         "s3://example-sequencing/basecalls/daylily/test-site/test-site/2026/"
-        "EXAMPLE_RUN/FC1/EXAMPLE_RUN/"
+        "20000101_ONT_EXAMPLE/FC1/20000101_ONT_EXAMPLE/"
     )
 
 
@@ -1417,7 +1438,7 @@ def test_process_samples_emits_ont_fastq_prefix_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1471,7 +1492,7 @@ def test_process_samples_emits_ont_fastq_prefix_rows(
         **_kwargs: object,
     ) -> None:
         concatenated.append([shard.uri for shard in plan.shards])
-        assert destination.endswith("20260424-ONT-100ul-PBK85691-barcode03-R1.fastq.gz")
+        assert destination.endswith("20000101-ONT-EXAMPLE-PBK85691-barcode03-R1.fastq.gz")
 
     monkeypatch.setattr(module, "list_s3_objects", fake_list_s3_objects)
     monkeypatch.setattr(
@@ -1499,18 +1520,18 @@ def test_process_samples_emits_ont_fastq_prefix_rows(
     )
 
     assert module.detect_manifest_data_modes(analysis_samples) == ["ont_solo"]
-    assert run_ids == ["20260424-ONT-100ul"]
+    assert run_ids == ["20000101-ONT-EXAMPLE"]
     assert concatenated == [[obj.uri for obj in _valid_ont_objects(prefix)]]
     assert created_files == [
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/"
-        "20260424-ONT-100ul_HG003-PROMETHION-SQK-LSK114-blood-test-site_PBK85691_barcode03_0/"
-        "20260424-ONT-100ul-PBK85691-barcode03-R1.fastq.gz"
+        "20000101-ONT-EXAMPLE_HG003-PROMETHION-SQK-LSK114-blood-test-site_PBK85691_barcode03_0/"
+        "20000101-ONT-EXAMPLE-PBK85691-barcode03-R1.fastq.gz"
     ]
     units_row = units_rows[0]
-    assert units_row["RUNID"] == "20260424-ONT-100ul"
+    assert units_row["RUNID"] == "20000101-ONT-EXAMPLE"
     assert units_row["LANEID"] == "PBK85691"
     assert units_row["BARCODEID"] == "barcode03"
-    assert units_row["ONT_R1_PATH"].endswith("20260424-ONT-100ul-PBK85691-barcode03-R1.fastq.gz")
+    assert units_row["ONT_R1_PATH"].endswith("20000101-ONT-EXAMPLE-PBK85691-barcode03-R1.fastq.gz")
     assert units_row["ONT_R2_PATH"] == "na"
     assert units_row["DEEP_MODEL"] == "ONT_R104"
 
@@ -1572,7 +1593,7 @@ def test_ont_fastq_concat_bundles_small_shards(
 ) -> None:
     prefix = _ont_prefix()
     shards = [
-        module.parse_ont_fastq_shard(obj, expected_tag="barcode03", run_id="20260424-ONT-100ul")
+        module.parse_ont_fastq_shard(obj, expected_tag="barcode03", run_id="20000101-ONT-EXAMPLE")
         for obj in _valid_ont_objects(prefix)
     ]
     uploaded_groups: list[list[str]] = []
@@ -1618,7 +1639,7 @@ def test_process_samples_emits_hybrid_ilmn_ont_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1716,7 +1737,7 @@ def test_process_samples_emits_pacbio_and_roche_rows(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -1830,7 +1851,7 @@ def test_process_samples_rejects_ultima_cram_without_crai(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -2076,7 +2097,7 @@ def test_precheck_run_metrics_rejects_parent_relative_destination(
     assert checked_paths == []
 
 
-def test_main_precheck_only_validates_run_metrics_without_copying(
+def test_precheck_only_validates_run_metrics_without_copying(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2088,40 +2109,21 @@ def test_main_precheck_only_validates_run_metrics_without_copying(
     fofn.write_text("metric.txt\n", encoding="utf-8")
     checked_paths: list[str] = []
 
-    def fake_precheck_manifest(
-        *_args: object, **_kwargs: object
-    ) -> tuple[module.PrecheckReport, list[module.ManifestRow]]:
-        return module.PrecheckReport(0, 0, 0, 0, ()), []
-
     def fake_check_source_path(path: str, **_kwargs: object) -> None:
         checked_paths.append(path)
 
     def unexpected_copy_step(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("precheck-only must not copy files")
 
-    monkeypatch.setattr(module, "precheck_manifest", fake_precheck_manifest)
     monkeypatch.setattr(module, "check_source_path", fake_check_source_path)
     monkeypatch.setattr(module, "ensure_remote_stage_writable", unexpected_copy_step)
     monkeypatch.setattr(module, "stage_run_metrics", unexpected_copy_step)
 
-    rc = module.main(
-        [
-            str(analysis_samples),
-            "--reference-s3-uri",
-            "s3://reference",
-            "--control-data-s3-uri",
-            "s3://control-data",
-            "--stage-s3-uri",
-            "s3://stage",
-            "--profile",
-            "dev",
-            "--run-metric-staging",
-            f"RUN1:ILMN:{fofn}",
-            "--precheck-only",
-        ]
+    files = module.precheck_run_metrics(
+        module.parse_run_metric_staging_specs([f"RUN1:ILMN:{fofn}"]),
+        reference_s3_uri="s3://reference", aws_env={}, debug=False,
     )
-
-    assert rc == 0
+    assert len(files) == 1
     assert checked_paths == [str(metric.resolve())]
 
 
@@ -2129,7 +2131,7 @@ def _minimal_ilmn_header() -> str:
     return "\t".join(
         [
             "RUN_ID",
-            "SAMPLE_ID",
+            "SAMPLEID",
             "EXPERIMENTID",
             "SAMPLE_TYPE",
             "LIB_PREP",
@@ -2173,7 +2175,7 @@ def _mounted_ilmn_header() -> str:
     return "\t".join(
         [
             "RUN_ID",
-            "SAMPLE_ID",
+            "SAMPLEID",
             "EXPERIMENTID",
             "SAMPLE_TYPE",
             "LIB_PREP",
@@ -2305,8 +2307,8 @@ def test_precheck_manifest_collects_multiple_row_errors(
     ]
     failure = module.format_precheck_failure(report)
     assert "Precheck failed; no files were copied." in failure
-    assert "SAMPLE_ID=S1" in failure
-    assert "SAMPLE_ID=S2" in failure
+    assert "SAMPLEID=S1" in failure
+    assert "SAMPLEID=S2" in failure
 
 
 def test_precheck_manifest_collects_multiple_structural_errors_in_one_row(
@@ -2318,7 +2320,7 @@ def test_precheck_manifest_collects_multiple_structural_errors_in_one_row(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -2375,7 +2377,7 @@ def test_precheck_manifest_rejects_giab_replicate_external_id(
     header = "\t".join(
         [
             "RUN_ID",
-            "SAMPLE_ID",
+            "SAMPLEID",
             "EXPERIMENTID",
             "SAMPLE_TYPE",
             "LIB_PREP",
@@ -2459,7 +2461,7 @@ def test_precheck_manifest_respects_explicit_false_positive_control(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -2526,7 +2528,7 @@ def test_precheck_manifest_infers_positive_control_when_flag_is_omitted(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -2594,7 +2596,7 @@ def test_precheck_manifest_rejects_explicit_positive_control_with_non_giab_path(
         "\t".join(
             [
                 "RUN_ID",
-                "SAMPLE_ID",
+                "SAMPLEID",
                 "EXPERIMENTID",
                 "SAMPLE_TYPE",
                 "LIB_PREP",
@@ -2648,7 +2650,7 @@ def test_precheck_manifest_rejects_explicit_positive_control_with_non_giab_path(
     )
 
 
-def test_main_precheck_failure_does_not_stage_or_write_configs(
+def test_precheck_failure_does_not_stage_or_write_configs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -2679,33 +2681,18 @@ def test_main_precheck_failure_does_not_stage_or_write_configs(
     monkeypatch.setattr(module, "aws_copy", forbidden("aws_copy"))
     monkeypatch.setattr(module, "write_tsv", forbidden("write_tsv"))
 
-    rc = module.main(
-        [
-            str(analysis_samples),
-            "--reference-s3-uri",
-            "s3://bucket",
-            "--control-data-s3-uri",
-            "s3://control-data",
-            "--stage-s3-uri",
-            "s3://stage",
-            "--profile",
-            "test",
-            "--region",
-            "us-west-2",
-            "--config-dir",
-            str(tmp_path / "config"),
-        ]
+    report, _rows = module.precheck_manifest(
+        analysis_samples, reference_s3_uri=_s3_role_uris(), aws_env={}, debug=False,
     )
-
-    captured = capsys.readouterr()
-    assert rc == 1
-    assert "Precheck failed; no files were copied." in captured.err
-    assert "Precheck passed" not in captured.out
+    assert report.issues
+    diagnostic = module.format_precheck_failure(report)
+    assert "Precheck failed; no files were copied." in diagnostic
+    assert "Precheck passed" not in capsys.readouterr().out
     assert forbidden_calls == []
     assert not (tmp_path / "config").exists()
 
 
-def test_main_precheck_only_clean_manifest_exits_without_copies(
+def test_precheck_only_clean_manifest_exits_without_copies(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -2727,30 +2714,15 @@ def test_main_precheck_only_clean_manifest_exits_without_copies(
     monkeypatch.setattr(module, "aws_copy", forbidden)
     monkeypatch.setattr(module, "write_tsv", forbidden)
 
-    rc = module.main(
-        [
-            str(analysis_samples),
-            "--reference-s3-uri",
-            "s3://bucket",
-            "--control-data-s3-uri",
-            "s3://control-data",
-            "--stage-s3-uri",
-            "s3://stage",
-            "--profile",
-            "test",
-            "--region",
-            "us-west-2",
-            "--precheck-only",
-        ]
+    report, _rows = module.precheck_manifest(
+        analysis_samples, reference_s3_uri=_s3_role_uris(), aws_env={}, debug=False,
     )
-
-    captured = capsys.readouterr()
-    assert rc == 0
-    assert "Precheck passed:" in captured.out
-    assert captured.err == ""
+    assert not report.issues
+    assert "Precheck passed:" in module.format_precheck_success(report)
+    assert capsys.readouterr().err == ""
 
 
-def test_main_precheck_only_bad_manifest_reports_aggregated_errors(
+def test_precheck_only_bad_manifest_reports_aggregated_errors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -2775,25 +2747,11 @@ def test_main_precheck_only_bad_manifest_reports_aggregated_errors(
         lambda *args, **kwargs: pytest.fail("precheck failure must not run write test"),
     )
 
-    rc = module.main(
-        [
-            str(analysis_samples),
-            "--reference-s3-uri",
-            "s3://bucket",
-            "--control-data-s3-uri",
-            "s3://control-data",
-            "--stage-s3-uri",
-            "s3://stage",
-            "--profile",
-            "test",
-            "--region",
-            "us-west-2",
-            "--precheck-only",
-        ]
+    report, _rows = module.precheck_manifest(
+        analysis_samples, reference_s3_uri=_s3_role_uris(), aws_env={}, debug=False,
     )
-
-    captured = capsys.readouterr()
-    assert rc == 1
-    assert "Precheck failed; no files were copied." in captured.err
-    assert "SAMPLE_ID=S1" in captured.err
-    assert "SAMPLE_ID=S2" in captured.err
+    assert report.issues
+    diagnostic = module.format_precheck_failure(report)
+    assert "Precheck failed; no files were copied." in diagnostic
+    assert "SAMPLEID=S1" in diagnostic
+    assert "SAMPLEID=S2" in diagnostic

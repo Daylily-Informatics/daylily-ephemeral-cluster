@@ -276,9 +276,9 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
     assert len(units_rows) == expected["rows"]
     assert run_ids
     assert samples_rows[0]["SAMPLEID"] == "HG003"
-    assert samples_rows[0]["SAMPLESOURCE"] == "blood"
+    assert all(row.sample.sample_source == "blood" for row in rows)
     assert samples_rows[0]["SAMPLECLASS"] == "research"
-    assert samples_rows[0]["BIOLOGICAL_SEX"] == "male"
+    assert all(row.sample.biological_sex == "male" for row in rows)
     assert samples_rows[0]["SAMPLE_TYPE"] == "gdna"
     assert samples_rows[0]["CONCORDANCE_CONTROL_PATH"].startswith(
         "/fsx/staging/staged_external_sequencing_data/remote_stage_test/"
@@ -294,6 +294,6 @@ def test_staging_example_manifests_mock_stage_expected_outputs(
         ), f"{example_name} did not set {field}={value}"
 
     if example_name == "hybrid_ilmn_ont":
-        assert all(row["SAMPLEUSE"] == "posControl" for row in units_rows)
+        assert samples_rows[0]["SAMPLEUSE"] == "posControl"
         assert all(row["BWA_KMER"] == "na" for row in units_rows)
         assert all(row["DEEP_MODEL"] == "WGS" for row in units_rows)

@@ -2894,6 +2894,8 @@ class TestConfigureHeadnode:
         mock_write_remote_text.assert_called()
 
     def test_running_dyec_release_rejects_mismatched_ref(self, monkeypatch):
+        from daylily_ec.version_policy import reset_version_policy
+        reset_version_policy()
         monkeypatch.setenv("DYEC_STRICT_VERSION_CHECKS", "1")
         assert not configure_headnode(
             "test-cluster",
