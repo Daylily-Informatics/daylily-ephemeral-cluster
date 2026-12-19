@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+from pathlib import Path
 import shlex
 import subprocess
 from types import SimpleNamespace
@@ -93,15 +94,8 @@ def _assert_immutable_pinned_dayoa_controller(script: str) -> None:
         "gatheredall.dragen_all_callers.log",
         "gatheredall.sentdhuomr.sv",
         "gatheredall.sentdhuomr.sv.log",
-        "config/specimens.tsv",
-        "config/samples.tsv",
-        "config/libraries.tsv",
-        "config/sequencing_inputs.tsv",
-        "config/analysis_units.tsv",
-        "config/analysis_unit_inputs.tsv",
-        "config/dyec_manifest_stage_receipt.json",
-        "config/dyec_runtime_config.yaml",
-        "config/dyec_analysis_recovery_source.json",
+        "config/controller_analysis_units_inputs.json",
+        "config/dyec_inputs_stage_receipt.json",
         "config/day_profiles/slurm/.template-source.metadata",
         ".java/fonts/*/fcinfo-*.properties",
         ".pki/nssdb/cert9.db",
@@ -238,32 +232,27 @@ class TestSshIntoHeadnodeScript:
 class TestRunOmicsAnalysisHeadnodeScript:
     @pytest.fixture(autouse=True)
     def _default_remote_user(self, monkeypatch):
+        monkeypatch.setattr("daylily_ec.results_operations.cluster_results_binding", lambda *_: None)
         monkeypatch.setattr(run_omics_module, "resolve_remote_user", lambda *args, **kwargs: "ubuntu")
 
     def test_controller_has_no_embedded_dayoa_source_patch_payload(self):
         assert not hasattr(run_omics_module, "BCLCONVERT_PROFILE_PATCH_SCRIPT")
         assert not hasattr(run_omics_module, "BCLCONVERT_LANE_SPLIT_PATCH_SCRIPT")
 
-    def test_parse_remote_config_success(self):
-        result = run_omics_module.parse_remote_config(
-            "\n".join(
-                [
-                    "__DAYLILY_STAGE_DIR__=/fsx/stage/run-1",
-                    "__DAYLILY_STAGE_SPECIMENS__=/fsx/stage/run-1/foo_specimens.tsv",
-                    "__DAYLILY_STAGE_SAMPLES__=/fsx/stage/run-1/foo_samples.tsv",
-                    "__DAYLILY_STAGE_LIBRARIES__=/fsx/stage/run-1/foo_libraries.tsv",
-                ]
-            )
-        )
+    @pytest.mark.parametrize("retired", ["sample_manifest_v12", "six_manifest", "run_context"])
+    def test_explicitly_reject_retired_input_contracts(self, retired):
+        with pytest.raises(SystemExit) as error:
+            run_omics_module.build_parser().parse_args([
+                "--analysis-id", "analysis", "--git-tag", "24.0.0", "--input-contract", retired
+            ])
+        assert error.value.code == 2
 
-        assert result.stage_dir == "/fsx/stage/run-1"
-        assert result.samples_path.endswith("foo_samples.tsv")
-        assert result.specimens_path.endswith("foo_specimens.tsv")
-        assert result.libraries_path.endswith("foo_libraries.tsv")
-
-    def test_parse_remote_config_error_marker_raises(self):
-        with pytest.raises(CommandError, match="Remote lookup failed: missing_stage_dir"):
-            run_omics_module.parse_remote_config("__DAYLILY_ERROR__=missing_stage_dir")
+    def test_input_path_is_explicit(self):
+        args = run_omics_module.build_parser().parse_args([
+            "--analysis-id", "analysis", "--git-tag", "24.0.0", "--inputs-json", "request.json"
+        ])
+        assert args.input_contract == "analysis_inputs_json"
+        assert args.inputs_json == "request.json"
 
     def test_main_requires_analysis_identity(self):
         with pytest.raises(SystemExit) as exc:
@@ -370,10 +359,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             target="produce_snv_concordances",
             genome="hg38",
             jobs=8,
-            aligners=["bwa2a", "strobe"],
-            dedupers=["dmd"],
-            snv_callers=["deep"],
-            sv_callers=["tiddit"],
             containerized=False,
             dry_run=True,
             extra="--rerun-incomplete",
@@ -381,8 +366,8 @@ class TestRunOmicsAnalysisHeadnodeScript:
 
         assert "DAY_CONTAINERIZED=false" in command
         assert "dy-r" in command
-        assert "aligners=['bwa2a','strobe']" in command
-        assert "sv_callers=['tiddit']" in command
+        assert "--inputs-json config/controller_analysis_units_inputs.json" in command
+        assert "--config" not in command
         assert "-j 8" in command
         assert "-n" in command
         assert "--rerun-incomplete" in command
@@ -395,10 +380,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             target="help",
             genome="hg38",
             jobs=1,
-            aligners=["bwa2a"],
-            dedupers=["dmd"],
-            snv_callers=["deep"],
-            sv_callers=[],
             containerized=False,
             dry_run=True,
             extra=None,
@@ -460,48 +441,12 @@ class TestRunOmicsAnalysisHeadnodeScript:
             )
         assert exc_info.value.code == 2
 
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.run_shell")
-    def test_discover_stage_config_with_explicit_stage_dir(self, mock_run_shell, capsys):
-        mock_run_shell.return_value = SimpleNamespace(
-            stdout="\n".join(
-                [
-                    "__DAYLILY_STAGE_DIR__=/home/ubuntu/stage/run-1",
-                    "__DAYLILY_STAGE_SPECIMENS__=/home/ubuntu/stage/run-1/foo_specimens.tsv",
-                    "__DAYLILY_STAGE_SAMPLES__=/home/ubuntu/stage/run-1/foo_samples.tsv",
-                    "__DAYLILY_STAGE_LIBRARIES__=/home/ubuntu/stage/run-1/foo_libraries.tsv",
-                ]
-            )
-            + "\n",
-            stderr="",
-        )
-
-        config = run_omics_module.discover_stage_config(
-            "i-abc123",
-            "dev",
-            "us-west-2",
-            "ubuntu",
-            "~/stage/run-1",
-        )
-
-        script = mock_run_shell.call_args.args[2]
-        assert "/home/ubuntu/stage/run-1" in script
-        assert "WAIT_DEADLINE=$((SECONDS +" in script
-        assert "last_error=missing_stage_dir" in script
-        assert "found_config=true" in script
-        assert "break" in script
-        assert (
-            'samples_file=$(ls -1 "$STAGE_DIR"/*_samples.tsv 2>/dev/null | head -n 1 || true)'
-            in script
-        )
-        assert 'specimens_file=$(ls -1 "$STAGE_DIR"/*_specimens.tsv 2>/dev/null | head -n 1 || true)' in script
-        assert 'libraries_file=$(ls -1 "$STAGE_DIR"/*_libraries.tsv 2>/dev/null | head -n 1 || true)' in script
-        assert "exit 0" not in script
-        assert (
-            mock_run_shell.call_args.kwargs["timeout"]
-            == run_omics_module.STAGE_CONFIG_DISCOVERY_TIMEOUT_SECONDS
-        )
-        assert config.stage_dir == "/home/ubuntu/stage/run-1"
-        assert "__DAYLILY_STAGE_DIR__=/home/ubuntu/stage/run-1" in capsys.readouterr().out
+    def test_rejects_stage_dir_discovery(self):
+        with pytest.raises(SystemExit) as rejected:
+            run_omics_module.build_parser().parse_args([
+                "--analysis-id", "analysis", "--git-tag", "24.0.0", "--stage-dir", "/fsx/stage/run-1"
+            ])
+        assert rejected.value.code == 2
 
     @patch(
         "daylily_ec.scripts.daylily_run_omics_analysis_headnode.run_shell",
@@ -518,15 +463,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 + "\n"
             ),
             stderr="",
-        ),
-    )
-    @patch(
-        "daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config",
-        return_value=run_omics_module.RemoteConfig(
-            stage_dir="/fsx/stage/run-1",
-            samples_path="/fsx/stage/run-1/foo_samples.tsv",
-            specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-            libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
         ),
     )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
@@ -552,7 +488,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         capsys,
     ):
@@ -560,16 +495,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         mock_validate_headnode_readiness.side_effect = lambda *args, **kwargs: events.append(
             "readiness"
         )
-        mock_discover.side_effect = lambda *args, **kwargs: (
-            events.append("discover")
-            or run_omics_module.RemoteConfig(
-                stage_dir="/fsx/stage/run-1",
-                samples_path="/fsx/stage/run-1/foo_samples.tsv",
-                specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-                libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
-            )
-        )
-
         tmux_result = mock_run_shell.return_value
         mock_run_shell.side_effect = lambda *args, **kwargs: events.append("tmux") or tmux_result
 
@@ -580,9 +505,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
-                "--stage-dir",
-                "/fsx/stage/run-1",
+                "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                 "--analysis-id",
                 "analysis",
                 "--executing-entity",
@@ -596,7 +521,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         assert rc == 0
-        assert events == ["readiness", "discover", "tmux"]
+        assert events == ["readiness", "tmux"]
         mock_validate_headnode_readiness.assert_called_once_with(
             "i-abc123",
             "us-west-2",
@@ -797,9 +722,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
-                "--stage-dir",
-                "/fsx/stage/run-1",
+                "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                 "--analysis-id",
                 "analysis",
                 "--executing-entity",
@@ -817,7 +742,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         mock_run_shell.reset_mock()
-        mock_discover.reset_mock()
         rc = run_omics_module.main(
             [
                 "--profile",
@@ -839,7 +763,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             ]
         )
         assert rc == 0
-        mock_discover.assert_not_called()
         continuation_script = mock_run_shell.call_args.args[2]
         continuation_outer_syntax = subprocess.run(
             ["bash", "-n"],
@@ -1035,7 +958,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1059,7 +981,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         tmp_path,
     ):
@@ -1099,7 +1020,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
 
         assert rc == 0
         assert events == ["readiness", "tmux"]
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         assert "RUN_CONTEXT_MODE=true" in script
         assert "RUN-1" in script
@@ -1127,7 +1047,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1151,7 +1070,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         tmp_path,
     ):
@@ -1195,7 +1113,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
 
         assert rc == 0
         assert events == ["readiness", "tmux"]
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         assert "SAMPLE_CONFIG_MODE=true" in script
         assert "Specimen EUID" in script
@@ -1222,7 +1139,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1246,7 +1162,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         tmp_path,
     ):
@@ -1278,7 +1193,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         assert rc == 0
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         assert "bclconvert_runtime_tables_requested" in script
         assert "*produce_illumina_run_qc*|" not in script
@@ -1313,7 +1227,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1337,7 +1250,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         tmp_path,
     ):
@@ -1368,7 +1280,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         assert rc == 0
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         assert "ultima_run_qc_config_requested" not in script
         assert "append_ultima_run_qc_config" not in script
@@ -1392,7 +1303,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1416,7 +1326,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
         tmp_path,
     ):
@@ -1446,7 +1355,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         assert rc == 0
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         _assert_immutable_pinned_dayoa_controller(script)
 
@@ -1465,15 +1373,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 + "\n"
             ),
             stderr="",
-        ),
-    )
-    @patch(
-        "daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config",
-        return_value=run_omics_module.RemoteConfig(
-            stage_dir="/fsx/stage/run-1",
-            samples_path="/fsx/stage/run-1/foo_samples.tsv",
-            specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-            libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
         ),
     )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
@@ -1499,7 +1398,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        _mock_discover,
         mock_run_shell,
     ):
         rc = run_omics_module.main(
@@ -1509,9 +1407,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
-                "--stage-dir",
-                "/fsx/stage/run-1",
+                "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                 "--analysis-id",
                 "alignstats-run",
                 "--executing-entity",
@@ -1544,15 +1442,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch(
-        "daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config",
-        return_value=run_omics_module.RemoteConfig(
-            stage_dir="/fsx/stage/run-1",
-            samples_path="/fsx/stage/run-1/foo_samples.tsv",
-            specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-            libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
-        ),
-    )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1576,7 +1465,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        _mock_discover,
         mock_run_shell,
     ):
         rc = run_omics_module.main(
@@ -1586,9 +1474,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
-                "--stage-dir",
-                "/fsx/stage/run-1",
+                "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                 "--analysis-id",
                 "snv-concordance-run",
                 "--executing-entity",
@@ -1621,15 +1509,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch(
-        "daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config",
-        return_value=run_omics_module.RemoteConfig(
-            stage_dir="/fsx/stage/run-1",
-            samples_path="/fsx/stage/run-1/foo_samples.tsv",
-            specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-            libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
-        ),
-    )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1653,7 +1532,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        _mock_discover,
         mock_run_shell,
     ):
         rc = run_omics_module.main(
@@ -1663,9 +1541,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
-                "--stage-dir",
-                "/fsx/stage/run-1",
+                "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                 "--analysis-id",
                 "kitchensink-run",
                 "--executing-entity",
@@ -1698,7 +1576,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
             stderr="",
         ),
     )
-    @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1722,7 +1599,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        mock_discover,
         mock_run_shell,
     ):
         rc = run_omics_module.main(
@@ -1746,7 +1622,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
 
         assert rc == 0
-        mock_discover.assert_not_called()
         script = mock_run_shell.call_args.args[2]
         assert "INPUT_STAGING_MODE=false" in script
         assert "DEFAULT_ACTIVATION=false" in script
@@ -1778,15 +1653,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         "daylily_ec.scripts.daylily_run_omics_analysis_headnode.run_shell",
         return_value=SimpleNamespace(stdout="", stderr=""),
     )
-    @patch(
-        "daylily_ec.scripts.daylily_run_omics_analysis_headnode.discover_stage_config",
-        return_value=run_omics_module.RemoteConfig(
-            stage_dir="/fsx/stage/run-1",
-            samples_path="/fsx/stage/run-1/foo_samples.tsv",
-            specimens_path="/fsx/stage/run-1/foo_specimens.tsv",
-            libraries_path="/fsx/stage/run-1/foo_libraries.tsv",
-        ),
-    )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.validate_headnode_readiness")
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.wait_for_ssm_online")
     @patch(
@@ -1810,7 +1676,6 @@ class TestRunOmicsAnalysisHeadnodeScript:
         _mock_target,
         _mock_wait,
         _mock_validate_headnode_readiness,
-        _mock_discover,
         _mock_run_shell,
     ):
         with pytest.raises(CommandError, match="did not report success"):
@@ -1821,9 +1686,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
                     "--git-tag",
                     "12.0.5",
                     "--input-contract",
-                    "sample_manifest_v12",
-                    "--stage-dir",
-                    "/fsx/stage/run-1",
+                    "analysis_inputs_json",
+                "--inputs-json",
+                str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
                     "--analysis-id",
                     "analysis",
                     "--executing-entity",

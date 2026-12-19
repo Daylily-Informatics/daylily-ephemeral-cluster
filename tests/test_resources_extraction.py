@@ -77,10 +77,14 @@ def test_ensure_extracted_extracts_expected_files(tmp_path, monkeypatch):
     )
 
 
-def test_hybrid_pangenome_preparation_examples_match_packaged_snapshot():
+def test_catalog_and_headnode_utilities_match_packaged_snapshot():
     repo_root = Path(__file__).resolve().parents[1]
     payload_root = repo_root / "daylily_ec/resources/payload"
-    for relative_path in HYBRID_PANGENOME_PREPARATION_RELPATHS:
+    for relative_path in (
+        "config/daylily_pipeline_command_catalog.yaml",
+        "config/daylily_cli_global.yaml",
+        "bin/headnode_utils/daylily-github-credential",
+    ):
         assert (repo_root / relative_path).read_bytes() == (
             payload_root / relative_path
         ).read_bytes()

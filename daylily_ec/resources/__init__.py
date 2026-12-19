@@ -101,6 +101,17 @@ def _expected_subpaths(root: Path) -> Iterable[Path]:
     yield root / "config" / "daylily_pipeline_command_catalog.yaml"
 
 
+def _validate_resources_dir(root: Path) -> None:
+    missing = [str(p) for p in _expected_subpaths(root) if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Invalid Daylily resources dir. Missing expected paths:\n"
+            + "\n".join(missing)
+            + "\n\n"
+            "Reinstall the exact daylily-ephemeral-cluster release."
+        )
+
+
 def _resources_need_refresh(dest: Path, src: Path) -> bool:
     refresh_rels = (
         "config/daylily_pipeline_command_catalog.yaml",

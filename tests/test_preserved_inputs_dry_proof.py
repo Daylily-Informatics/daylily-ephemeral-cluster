@@ -15,7 +15,7 @@ from tests.test_workflow_launch_agent_identity import BASE
 
 def preserved_args():
     return BASE + [
-        "--input-contract", "six_manifest", "--no-input-staging", "--dry-run",
+        "--input-contract", "analysis_inputs_json", "--no-input-staging", "--dry-run",
         "--reuse-existing-analysis-dir", "--reuse-local-git-ref",
         "--reuse-local-git-commit", "a" * 40,
         "--dy-command", "dy-r produce_vep --set-resources vep_chromosome:exclusive= -j 6",
@@ -31,7 +31,7 @@ def test_public_preserved_dry_keeps_command_inputs_and_mtime(monkeypatch):
     assert result.exit_code == 0, result.output
     [args] = captured
     for flag, value in [
-        ("--input-contract", "six_manifest"), ("--rerun-triggers", "mtime"),
+        ("--input-contract", "analysis_inputs_json"), ("--rerun-triggers", "mtime"),
         ("--reuse-local-git-commit", "a" * 40),
     ]:
         assert args[args.index(flag) + 1] == value
@@ -59,17 +59,19 @@ def test_unsafe_preserved_proof_refused_before_host_resolution(monkeypatch, remo
     args = preserved_args()
     for item in remove:
         args.remove(item)
-    with pytest.raises(CommandError, match="preserved_inputs_proof"):
-        launch.main(args + add)
+    if add and add[0] in {"--manifest-dir", "--runtime-config-file", "--bootstrap-test-config"}:
+        with pytest.raises(SystemExit) as rejected:
+            launch.main(args + add)
+        assert rejected.value.code == 2
+    else:
+        with pytest.raises(CommandError, match="preserved_inputs_proof"):
+            launch.main(args + add)
 
 
 def test_freeze_preserved_inputs_binds_files_command_root_and_source(tmp_path, monkeypatch):
     repo = tmp_path / "analysis_results" / "owner" / "analysis" / "daylily-omics-analysis"
     (repo / "config").mkdir(parents=True)
-    names = list(c.RUNTIME_TABLES[:6]) + [
-        "config/dyec_manifest_stage_receipt.json", "config/runtime.yaml",
-        ".dyec/cost-context.json",
-    ]
+    names = list(c.RUNTIME_TABLES + c.RUNTIME_RECEIPTS)
     for name in names:
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text('{"fixture": true}\n')
@@ -86,8 +88,8 @@ def test_freeze_preserved_inputs_binds_files_command_root_and_source(tmp_path, m
     request = {
         "analysis_id": "analysis", "executing_entity": "owner", "dayoa_tag": "19.0.2",
         "dayoa_commit": "a" * 40, "target": {"cluster": "cluster-a"},
-        "input_contract": "six_manifest", "source_inputs": {}, "launch_settings": {},
-        "dy_command": "dy-r produce_vep --configfile config/runtime.yaml --set-resources "
+        "input_contract": "analysis_inputs_json", "source_inputs": {}, "launch_settings": {},
+        "dy_command": "dy-r produce_vep --inputs-json config/controller_analysis_units_inputs.json --set-resources "
                       "vep_chromosome:exclusive= -j 6 --rerun-triggers mtime -n",
     }
     c.freeze(repo, attempt_id, request)
@@ -101,6 +103,6 @@ def test_freeze_preserved_inputs_binds_files_command_root_and_source(tmp_path, m
     assert "vep_chromosome:exclusive=" in capsule["effective_live_argv"]
     assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}
     c._unchanged(repo, capsule)
-    (repo / "config/samples.tsv").write_text("changed\n")
+    (repo / "config/controller_analysis_units_inputs.json").write_text("changed\n")
     with pytest.raises(c.ContinuationError, match="capsule_inputs_or_projection_changed"):
         c._unchanged(repo, capsule)

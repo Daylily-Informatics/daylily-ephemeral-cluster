@@ -1,6 +1,7 @@
 """Explicit controller ownership, using generated shell and real local lock guards."""
 
 import json
+from pathlib import Path
 import os
 import subprocess
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from tests.test_cli_registry_v2 import _activate_dayec_runtime
 from tests.test_script_entrypoints import _controller_target_marker
 
 BASE = ["--profile", "dev", "--region", "us-west-2", "--cluster", "cluster-a",
-        "--git-tag", "18.1.12", "--analysis-id", "analysis", "--executing-entity", "johnm"]
+        "--git-tag", "24.0.0", "--genome", "hg38", "--analysis-id", "analysis", "--executing-entity", "johnm"]
 AGENT = "codex-private-refresh-20261012"
 
 
@@ -32,10 +33,6 @@ def generated(monkeypatch):
     monkeypatch.setattr(launch, "resolve_remote_user", lambda *_a, **_k: "ubuntu")
     monkeypatch.setattr(launch, "wait_for_ssm_online", lambda *_a, **_k: None)
     monkeypatch.setattr(launch, "validate_headnode_readiness", lambda *_a, **_k: None)
-    monkeypatch.setattr(launch, "discover_stage_config", lambda *_a, **_k: launch.RemoteConfig(
-        stage_dir="/fsx/stage/run-1", samples_path="/fsx/stage/run-1/samples.tsv",
-        specimens_path="/fsx/stage/run-1/specimens.tsv", libraries_path="/fsx/stage/run-1/libraries.tsv"))
-
     def remote(_instance, _region, script, **_kwargs):
         scripts.append(script)
         return SimpleNamespace(stdout="__DAYLILY_SESSION__=sess-1\n"
@@ -51,7 +48,7 @@ def generated(monkeypatch):
             args += ["--input-contract", "none", "--no-input-staging", "--reuse-existing-analysis-dir",
                 "--reuse-local-git-ref", "--reuse-local-git-commit", "a" * 40, "--dy-command", "dy-r help"]
             if mode == "preserved-dry":
-                args[args.index("--input-contract") + 1] = "six_manifest"
+                args[args.index("--input-contract") + 1] = "analysis_inputs_json"
                 args += ["--dry-run"]
             elif mode == "dry":
                 args += ["--dry-run", "--revalidate-from-dry-attempt", "00000000-0000-4000-8000-333333333333"]
@@ -59,7 +56,7 @@ def generated(monkeypatch):
                 args += ["--continue-from-dry-attempt", "00000000-0000-4000-8000-333333333333",
                     "--expect-dry-proof-sha256", "b" * 64, "--continuation-id", "00000000-0000-4000-8000-333333333333"]
         else:
-            args += ["--input-contract", "sample_manifest_v12", "--stage-dir", "/fsx/stage/run-1"]
+            args += ["--input-contract", "analysis_inputs_json", "--inputs-json", str(Path(__file__).parent / "fixtures" / "run_inputs.json")]
         if cache_release:
             args += ["--release-results-cache-on-success"]
         if agent is not None:
@@ -125,9 +122,9 @@ def test_actual_native_dry_and_continuation_generation_preserves_explicit_owner(
     assert 'if [[ "$ANALYSIS_LOCK_MODE" == "true" ]]' in script
     assert 'dyec analysis lock acquire' in script
     if mode == "preserved-dry":
-        assert "SAMPLE_CONFIG_MODE=false" in script
+        assert "INPUT_CONTRACT=analysis_inputs_json" in script
         assert "INPUT_STAGING_MODE=false" in script
-        assert "RUNTIME_CONFIG_SHA256=''" in script
+        assert "INPUTS_JSON_PAYLOAD=''" in script
 
 
 @pytest.mark.parametrize("defect", ["incomplete_flags", "no_native_lock", "staging"])

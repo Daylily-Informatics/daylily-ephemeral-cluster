@@ -93,12 +93,7 @@ class FakePaginator:
 
     def paginate(self, **kwargs):
         self._cfn.calls.append(("paginate", kwargs))
-        yield {
-            "StackSummaries": [
-                {"StackName": name, "StackStatus": stack["StackStatus"]}
-                for name, stack in self._cfn.stacks.items()
-            ]
-        }
+        yield {"Stacks": list(self._cfn.stacks.values())}
 
 
 class FakeWaiter:
@@ -116,7 +111,7 @@ class FakeCloudFormation:
 
     def get_paginator(self, name: str) -> FakePaginator:
         self.calls.append(("get_paginator", {"name": name}))
-        assert name == "list_stacks"
+        assert name == "describe_stacks"
         return FakePaginator(self)
 
     def describe_stacks(self, StackName: str):

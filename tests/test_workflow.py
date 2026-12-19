@@ -674,6 +674,9 @@ class TestAzClusterTemplateResolution:
             "i192shm",
             "i384shm",
             "i192nvme",
+            "i96nvme",
+            "i128nvme",
+            "i384nvme",
         ]
         assert queues[0]["CustomActions"]["OnNodeConfigured"]["Args"][-2:] == ["dragen", "mirror-v1"]
         assert queues[1]["CapacityType"] == "ONDEMAND"
@@ -681,7 +684,14 @@ class TestAzClusterTemplateResolution:
         assert queues[1]["ComputeResources"][0]["Name"] == "f26xlargeod"
         assert "SpotPrice" not in queues[1]["ComputeResources"][0]
         for queue in queues[2:]:
-            assert queue["CustomActions"]["OnNodeConfigured"]["Args"][-2:] == ["cpu", "mirror-v1"]
+            configured = queue["CustomActions"]["OnNodeConfigured"]
+            if queue["Name"].endswith("nvme"):
+                install, verify = configured["Sequence"]
+                assert verify["Script"].endswith("/prepare_rhel8_cpu_nvme.sh")
+                assert verify["Args"] == ["verify", ami_id, queue["Name"]]
+                assert install["Args"][-2:] == ["cpu", "mirror-v1"]
+            else:
+                assert configured["Args"][-2:] == ["cpu", "mirror-v1"]
             policies = [item["Policy"] for item in queue["Iam"]["AdditionalIamPolicies"]]
             assert policy_arn not in policies
             assert queue["ComputeResources"][0]["Efa"]["Enabled"] is False
@@ -695,9 +705,9 @@ class TestAzClusterTemplateResolution:
         with pytest.raises(ValueError, match="cluster-wide AMI"):
             validate_dragen_cluster_contract(cluster_yaml, inputs)
 
-        broken = rendered.replace("MaxCount: 1", "MaxCount: 2")
+        broken = rendered.replace("MaxCount: 12", "MaxCount: 13", 1)
         cluster_yaml.write_text(broken, encoding="utf-8")
-        with pytest.raises(ValueError, match="MinCount 0 and MaxCount 1"):
+        with pytest.raises(ValueError, match="MinCount 0 and integer MaxCount between 1 and 12"):
             validate_dragen_cluster_contract(cluster_yaml, inputs)
 
         missing_cpu_queue = yaml.safe_load(rendered)
@@ -707,7 +717,7 @@ class TestAzClusterTemplateResolution:
         cluster_yaml.write_text(yaml.safe_dump(missing_cpu_queue), encoding="utf-8")
         with pytest.raises(
             ValueError,
-            match="dragen, dragen-ondemand, i192, i128shm, i192shm, i384shm, and i192nvme",
+            match="dragen, dragen-ondemand, i192, i128shm, i192shm, i384shm, i192nvme, i96nvme, i128nvme, and i384nvme",
         ):
             validate_dragen_cluster_contract(cluster_yaml, inputs)
 
@@ -928,7 +938,7 @@ class TestRepositoryCatalogPreflight:
         assert check.status == CheckStatus.PASS
         assert check.details["path"] == str(catalog_path)
         assert check.details["repository_count"] >= 1
-        assert check.details["command_count"] == 11
+        assert check.details["command_count"] == 3
 
 
     def test_malformed_catalog_fails_with_headnode_day_clone_context(self, tmp_path):
@@ -1226,7 +1236,7 @@ class TestWorkflowResolutionHelpers:
 
         assert values.cost_center_name == "cluster-a-ccenter"
         assert values.cost_center_monthly_cap_usd == DEFAULT_COST_CENTER_MONTHLY_CAP_USD
-        assert values.cost_center_monthly_cap_usd == "200"
+        assert values.cost_center_monthly_cap_usd == "500"
 
     def test_local_budget_email_fallback_does_not_change_heartbeat_default(self):
         cfg = ConfigFile.model_validate(
@@ -1320,10 +1330,10 @@ class TestWorkflowResolutionHelpers:
 
         assert prompts == [
             ("Cost center name", "example-cluster-ccenter"),
-            ("Cost center monthly cap (USD)", "200"),
+            ("Cost center monthly cap (USD)", "500"),
         ]
         assert values.cost_center_name == "example-cluster-ccenter"
-        assert values.cost_center_monthly_cap_usd == "200"
+        assert values.cost_center_monthly_cap_usd == "500"
 
     def test_build_connection_command_uses_ssm_helper(self):
         cmd = _build_connection_command(
@@ -2200,6 +2210,7 @@ class TestRunCreateWorkflow:
             head_node_ip="54.1.2.3",
             say_available=False,
             config_overrides={
+                "sequencing_data_s3_uri": ["PROMPTUSER", "", ""],
                 "cost_center_name": ["PROMPTUSER", "project-a", ""],
                 "cost_center_monthly_cap_usd": ["PROMPTUSER", "200", ""],
                 "cost_center_allowed_users": ["PROMPTUSER", "ubuntu", ""],
@@ -2821,6 +2832,12 @@ class TestRunCreateWorkflow:
 
 class TestConfigureHeadnode:
     @pytest.fixture(autouse=True)
+    def offline_headnode_network(self, monkeypatch):
+        # Headnode setup starts after FSx readiness. These cases have no DRA.
+        monkeypatch.setattr("daylily_ec.aws.fsx_network.require_cluster",
+                            lambda *, cluster, region, profile: {"storage": []})
+
+    @pytest.fixture(autouse=True)
     def _running_release(self, monkeypatch, catalog_release):
         monkeypatch.setattr(
             "daylily_ec.versioning.get_release_version",
@@ -2876,7 +2893,8 @@ class TestConfigureHeadnode:
         assert "Daylily Ephemeral Cluster 16.1.85" in verify_call.args[2]
         mock_write_remote_text.assert_called()
 
-    def test_running_dyec_release_rejects_mismatched_ref(self):
+    def test_running_dyec_release_rejects_mismatched_ref(self, monkeypatch):
+        monkeypatch.setenv("DYEC_STRICT_VERSION_CHECKS", "1")
         assert not configure_headnode(
             "test-cluster",
             "i-abc123",
@@ -2962,49 +2980,28 @@ class TestConfigureHeadnode:
             profile="test",
         )
         assert ok is True
-        assert mock_run_shell.call_count == 10
-        assert [call.kwargs.get("timeout") for call in mock_run_shell.call_args_list] == [
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            3600,
-            None,
-        ]
-        assert [call.kwargs["as_user"] for call in mock_run_shell.call_args_list] == [
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-            "ubuntu",
-        ]
-        assert [
-            call.kwargs["require_startup_success"] for call in mock_run_shell.call_args_list
-        ] == [False, False, False, False, False, False, False, False, False, True]
+        assert mock_run_shell.call_count == 3
+        assert [c.kwargs.get("timeout") for c in mock_run_shell.call_args_list] == [None, 7200, None]
+        assert [c.kwargs["as_user"] for c in mock_run_shell.call_args_list] == ["ubuntu"] * 3
+        assert [c.kwargs["require_startup_success"] for c in mock_run_shell.call_args_list] == [False, False, True]
+        serial = mock_run_shell.call_args_list[1].args[2]
+        assert "flock -n 9" in serial
+        assert serial.index("Configure cluster-scoped") < serial.index("Clone repository") < serial.index("Install Miniconda")
         guard_cmd = mock_run_shell.call_args_list[0].args[2]
         assert "Refusing headnode configuration while a DayOA controller is active" in guard_cmd
         namespace_cmd = mock_run_shell.call_args_list[1].args[2]
         assert "DAYOA_CLUSTER_CACHE_NAMESPACE" in namespace_cmd
         assert "for cache_user in ubuntu daylily ec2-user" in namespace_cmd
         assert "Legacy linked Conda environments are forbidden" in namespace_cmd
-        tos_cmd = mock_run_shell.call_args_list[4].args[2]
-        assert "conda config --set plugins.auto_accept_tos true" in tos_cmd
-        assert "conda tos accept --user --override-channels" in tos_cmd
-        assert "https://repo.anaconda.com/pkgs/main" in tos_cmd
-        assert "https://repo.anaconda.com/pkgs/r" in tos_cmd
-        assert "sudo" not in tos_cmd
-        assert "--site" not in tos_cmd
-        assert 'source "$repo_dir/activate"' in mock_run_shell.call_args_list[5].args[2]
-        rebuild_cmd = mock_run_shell.call_args_list[5].args[2]
+        installer = (Path(__file__).resolve().parents[1] / "bin/install_miniconda").read_text()
+        assert "./bin/install_miniconda" in serial
+        assert "conda tos accept" not in serial
+        assert "config --add channels bioconda" in installer
+        assert "config --add channels conda-forge" in installer
+        assert "config --remove channels defaults" in installer
+        assert "config --set channel_priority strict" in installer
+        assert 'source "$repo_dir/activate"' in serial
+        rebuild_cmd = mock_run_shell.call_args_list[-2].args[2]
         assert 'mktemp -d "$dayec_conda_pkgs_root/configure.XXXXXX"' in rebuild_cmd
         assert 'export CONDA_PKGS_DIRS="$dayec_conda_pkgs"' in rebuild_cmd
         assert 'rm -rf -- "$dayec_conda_pkgs"' in rebuild_cmd
@@ -3017,7 +3014,7 @@ class TestConfigureHeadnode:
         assert "sudo install -o root -g root -m 0755" in rebuild_cmd
         assert '"$repo_dir/config/day_cluster/sbatch" /opt/slurm/bin/sbatch' in rebuild_cmd
         assert "cmp --silent" in rebuild_cmd
-        verify_cmd = mock_run_shell.call_args_list[9].args[2]
+        verify_cmd = mock_run_shell.call_args_list[-1].args[2]
         assert "Daylily Ephemeral Cluster 16.1.85" in verify_cmd
         assert "dyec --version" in verify_cmd
         mock_validate_headnode_readiness.assert_called_once_with(
@@ -3122,7 +3119,7 @@ class TestConfigureHeadnode:
         assert "daylily-github-credential" in helper_setup
         assert "git@github.com:Daylily-Informatics/" in helper_setup
         assert "ssh://git@github.com/Daylily-Informatics/" in helper_setup
-        clone_command = mock_run_shell.call_args_list[3].args[2]
+        clone_command = mock_run_shell.call_args_list[-2].args[2]
         assert "git clone https://github.com/" in clone_command
 
     @patch("daylily_ec.workflow.create_cluster.validate_headnode_readiness")
@@ -3180,7 +3177,7 @@ class TestConfigureHeadnode:
                 },
             },
         }
-        clone_cmd = mock_run_shell.call_args_list[2].args[2]
+        clone_cmd = mock_run_shell.call_args_list[-2].args[2]
         assert (
             "git clone git@github.com:Daylily-Informatics/daylily-ephemeral-cluster.git "
             "daylily-ephemeral-cluster"
@@ -3222,7 +3219,7 @@ class TestConfigureHeadnode:
         )
 
         assert ok is True
-        assert len(mock_run_shell.call_args_list) == 7
+        assert len(mock_run_shell.call_args_list) == 3
         assert all(call.kwargs["as_user"] == "ec2-user" for call in mock_run_shell.call_args_list)
         mock_validate_headnode_readiness.assert_called_once_with(
             "i-drg123",
@@ -3271,14 +3268,14 @@ class TestConfigureHeadnode:
             profile="test",
         )
         assert ok is False
-        assert mock_run_shell.call_count == 10
+        assert mock_run_shell.call_count == 3
         mock_validate_headnode_readiness.assert_called_once()
         mock_write_remote_text.assert_not_called()
 
     @patch("daylily_ec.workflow.create_cluster.validate_headnode_readiness")
     @patch("daylily_ec.aws.ssm.write_remote_text")
     @patch("daylily_ec.aws.ssm.run_shell")
-    def test_conda_tos_acceptance_failure_is_fatal(
+    def test_miniconda_installation_failure_is_fatal(
         self,
         mock_run_shell,
         mock_write_remote_text,
@@ -3292,18 +3289,15 @@ class TestConfigureHeadnode:
 
         mock_run_shell.side_effect = [
             SimpleNamespace(stdout="", stderr=""),
-            SimpleNamespace(stdout="", stderr=""),
-            SimpleNamespace(stdout="", stderr=""),
-            SimpleNamespace(stdout="", stderr=""),
             SsmCommandFailedError(
-                "tos failed",
+                "installation failed",
                 SsmCommandResult(
                     command_id="cmd-1",
                     instance_id="i-abc123",
                     status="Failed",
                     response_code=1,
                     stdout="",
-                    stderr="CondaToSNonInteractiveError",
+                    stderr="Miniconda installation failed",
                 ),
             ),
         ]
@@ -3315,7 +3309,8 @@ class TestConfigureHeadnode:
             profile="test",
         )
         assert ok is False
-        assert mock_run_shell.call_count == 5
+        assert mock_run_shell.call_count == 2
+        assert "./bin/install_miniconda" in mock_run_shell.call_args_list[-1].args[2]
         mock_validate_headnode_readiness.assert_not_called()
         mock_write_remote_text.assert_not_called()
 
@@ -3371,10 +3366,10 @@ class TestConfigureHeadnode:
             profile="test",
             dyec_repo_url="https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git",
             dyec_repo_ref="16.1.85",
-            repo_overrides={"daylily-omics-analysis": "feature/refactor"},
+            repo_overrides={"daylily-omics-analysis": "24.0.0"},
         )
         assert ok is True
-        assert mock_run_shell.call_count == 10
+        assert mock_run_shell.call_count == 3
         mock_write_remote_text.assert_called_once()
         mock_validate_headnode_readiness.assert_called_once()
 
@@ -3402,7 +3397,7 @@ class TestConfigureHeadnode:
             profile="test",
             dyec_repo_url="https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git",
             dyec_repo_ref="16.1.85",
-            repo_overrides={"daylily-omics-analysis": "feature/refactor"},
+            repo_overrides={"daylily-omics-analysis": "24.0.0"},
         )
         assert ok is False
         mock_validate_headnode_readiness.assert_not_called()
@@ -3437,7 +3432,7 @@ class TestConfigureHeadnode:
             profile="test",
             dyec_repo_url="https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git",
             dyec_repo_ref="16.1.85",
-            repo_overrides={"daylily-omics-analysis": "feature/refactor"},
+            repo_overrides={"daylily-omics-analysis": "24.0.0"},
         )
         assert ok is False
         mock_validate_headnode_readiness.assert_not_called()
@@ -3491,6 +3486,8 @@ class TestConfigureHeadnode:
         mock_run_shell.return_value = SimpleNamespace(stdout="", stderr="")
         mock_validate_headnode_readiness.return_value = SimpleNamespace(command_id="cmd-ready")
 
+        monkeypatch.setattr("daylily_ec.versioning.get_configurator_identity",
+                            lambda: {"version": "16.1.85", "dirty": False})
         ok = configure_headnode(
             cluster_name="test-cluster",
             head_node_instance_id="i-abc123",
@@ -3499,14 +3496,14 @@ class TestConfigureHeadnode:
         )
 
         assert ok is True
-        clone_cmd = mock_run_shell.call_args_list[2].args[2]
+        clone_cmd = mock_run_shell.call_args_list[-2].args[2]
         assert (
             "git clone https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git "
             "daylily-ephemeral-cluster"
         ) in clone_cmd
         assert "git checkout --detach refs/tags/16.1.85" in clone_cmd
         assert "feature-checkout" not in clone_cmd
-        assert mock_run_shell.call_count == 10
+        assert mock_run_shell.call_count == 3
         mock_subprocess_run.assert_not_called()
         mock_validate_headnode_readiness.assert_called_once()
         mock_write_remote_text.assert_not_called()
@@ -3541,7 +3538,7 @@ class TestConfigureHeadnode:
         )
 
         assert ok is True
-        clone_cmd = mock_run_shell.call_args_list[2].args[2]
+        clone_cmd = mock_run_shell.call_args_list[-2].args[2]
         assert (
             "git clone https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git "
             "daylily-ephemeral-cluster"
@@ -3592,6 +3589,7 @@ def _build_workflow_config(
         "cluster_name": ["USESETVALUE", "", "example-cluster"],
         "reference_s3_uri": ["USESETVALUE", "", "s3://dayoa-references"],
         "control_data_s3_uri": ["USESETVALUE", "", "s3://dayoa-control-data"],
+        "sequencing_data_s3_uri": ["USESETVALUE", "", "s3://example-sequencing/basecalls/"],
         "stage_s3_uri": [
             "USESETVALUE",
             "",
@@ -4021,13 +4019,13 @@ HeadNode:
     monkeypatch.setattr(
         create_cluster_module,
         "resolve_configured_headnode_repo_spec",
-        lambda *, deploy_key_auth: SimpleNamespace(
+        lambda *, deploy_key_auth, source_ref: SimpleNamespace(
             url=(
                 "git@github.com:Daylily-Informatics/daylily-ephemeral-cluster.git"
                 if deploy_key_auth
                 else "https://github.com/Daylily-Informatics/daylily-ephemeral-cluster.git"
             ),
-            ref="sentieon-single",
+            ref=source_ref if source_ref is not None else "16.1.85",
         ),
     )
 

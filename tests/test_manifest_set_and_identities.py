@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 from pathlib import Path
 
@@ -16,7 +15,8 @@ from daylily_ec.identity_receipts import (
     write_payload,
 )
 from daylily_ec.manifest_set import (
-    MANIFEST_NAMES,
+    INPUTS_FILENAME,
+    INPUTS_SCHEMA,
     ManifestSetError,
     identity_status,
     load_manifest_set,
@@ -24,28 +24,36 @@ from daylily_ec.manifest_set import (
 )
 
 
-def _write(path: Path, columns: list[str], rows: list[list[str]]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(columns)
-        writer.writerows(rows)
+def _write(path: Path, collection: str, columns: list[str], rows: list[list[str]]) -> None:
+    document = json.loads(path.read_text())
+    records = [dict(zip(columns, row, strict=True)) for row in rows]
+    if collection == "specimens":
+        for row in records:
+            row["SUBJECT_EUID"] = "fixture_subject"
+    document[collection] = records
+    path.write_text(json.dumps(document))
 
 
-def six_manifests(root: Path, *, delivery: bool = False) -> Path:
-    root.mkdir()
-    _write(root / "specimens.tsv", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", "Z-SP-1"]])
+def analysis_inputs(directory: Path, *, delivery: bool = False) -> Path:
+    directory.mkdir()
+    root = directory / INPUTS_FILENAME
+    root.write_text(json.dumps({
+        "schema_version": INPUTS_SCHEMA, "kind": "analysis",
+        "runs": [], "sources": [], "settings": {"genome_build": "hg38"}, "provenance": {},
+    }))
+    _write(root, "specimens", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", "Z-SP-1"]])
     _write(
-        root / "samples.tsv",
+        root, "samples",
         ["SAMPLEID", "SPECIMEN_ID", "SAMPLE_EUID"],
         [["SA1", "SP1", "Z-SA-1"]],
     )
     _write(
-        root / "libraries.tsv",
+        root, "libraries",
         ["LIBRARY_ID", "SAMPLEID", "LIBRARY_EUID"],
         [["L1", "SA1", "Z-L-1"], ["L2", "SA1", "Z-L-2"]],
     )
     _write(
-        root / "sequencing_inputs.tsv",
+        root, "sequencing_inputs",
         [
             "SEQUENCING_INPUT_UID",
             "LIBRARY_ID",
@@ -61,7 +69,7 @@ def six_manifests(root: Path, *, delivery: bool = False) -> Path:
         ],
     )
     _write(
-        root / "analysis_units.tsv",
+        root, "analysis_units",
         [
             "ANALYSIS_UNIT_UID",
             "SAMPLEID",
@@ -72,37 +80,37 @@ def six_manifests(root: Path, *, delivery: bool = False) -> Path:
         [["AU1", "SA1", "Z-AU-1", "Z-D-1", "reference" if delivery else ""]],
     )
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"], ["AU1", "I2", "lr", "2"]],
     )
     return root
 
 
-def test_load_six_manifests_preserves_plural_lineage(tmp_path: Path) -> None:
-    manifests = load_manifest_set(six_manifests(tmp_path / "m"))
-    assert tuple(manifests.paths) == MANIFEST_NAMES
+def test_load_analysis_inputs_preserves_plural_lineage(tmp_path: Path) -> None:
+    manifests = load_manifest_set(analysis_inputs(tmp_path / "m"))
+    assert manifests.paths == {INPUTS_FILENAME: manifests.path}
     details = selected_input_details(manifests)["AU1"]
     assert details["library_ids"] == ["L1", "L2"]
     assert [row["role"] for row in details["sequencing_inputs"]] == ["sr", "lr"]
     assert identity_status(manifests)["customer_release_eligible_units"] == 0
-    assert validate(manifests.root)["invariants"]["network_accessed"] is False
+    assert validate(manifests.path)["invariants"]["network_accessed"] is False
 
 
 def test_reused_z_euids_remain_test_only_fixture_values(tmp_path: Path) -> None:
     """A deliberately duplicated Z-* value is valid test data, not live identity."""
 
-    root = six_manifests(tmp_path / "reused-z")
+    root = analysis_inputs(tmp_path / "reused-z")
     repeated = "Z-reused-fixture-euid"
-    _write(root / "specimens.tsv", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", repeated]])
-    _write(root / "samples.tsv", ["SAMPLEID", "SPECIMEN_ID", "SAMPLE_EUID"], [["SA1", "SP1", repeated]])
+    _write(root, "specimens", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", repeated]])
+    _write(root, "samples", ["SAMPLEID", "SPECIMEN_ID", "SAMPLE_EUID"], [["SA1", "SP1", repeated]])
     _write(
-        root / "libraries.tsv",
+        root, "libraries",
         ["LIBRARY_ID", "SAMPLEID", "LIBRARY_EUID"],
         [["L1", "SA1", repeated], ["L2", "SA1", repeated]],
     )
     _write(
-        root / "analysis_units.tsv",
+        root, "analysis_units",
         ["ANALYSIS_UNIT_UID", "SAMPLEID", "ANALYSIS_UNIT_EUID", "DELIVERY_EUID"],
         [["AU1", "SA1", repeated, repeated]],
     )
@@ -117,31 +125,27 @@ def test_reused_z_euids_remain_test_only_fixture_values(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (lambda root: (root / "units.tsv").write_text("x\n", encoding="utf-8"), "legacy"),
-        (lambda root: (root / "libraries.tsv").unlink(), "missing required"),
-        (
-            lambda root: (root / "analysis_unit_inputs.tsv").write_text(
-                "ANALYSIS_UNIT_UID\tSEQUENCING_INPUT_UID\tROLE\tINPUT_ORDINAL\n"
-                "AU1\tI1\tbad\t1\n",
-                encoding="utf-8",
-            ),
-            "ROLE",
-        ),
+        (lambda doc: doc.update(units=[]), "exactly"),
+        (lambda doc: doc.pop("libraries"), "exactly"),
+        (lambda doc: doc["analysis_unit_inputs"][0].update(ROLE="bad"), "ROLE"),
+        (lambda doc: doc["specimens"][0].pop("SUBJECT_EUID"), "SUBJECT_EUID"),
     ],
 )
 def test_manifest_contract_rejects_incomplete_or_legacy(
     tmp_path: Path, mutation, message: str
 ) -> None:
-    root = six_manifests(tmp_path / "m")
-    mutation(root)
+    root = analysis_inputs(tmp_path / "m")
+    document = json.loads(root.read_text())
+    mutation(document)
+    root.write_text(json.dumps(document))
     with pytest.raises(ManifestSetError, match=message):
         load_manifest_set(root)
 
 
 def test_manifest_contract_rejects_cross_sample_and_noncontiguous_inputs(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "cross")
-    _write(root / "samples.tsv", ["SAMPLEID", "SPECIMEN_ID"], [["SA1", "SP1"], ["SA2", "SP1"]])
-    _write(root / "libraries.tsv", ["LIBRARY_ID", "SAMPLEID"], [["L1", "SA1"], ["L2", "SA2"]])
+    root = analysis_inputs(tmp_path / "cross")
+    _write(root, "samples", ["SAMPLEID", "SPECIMEN_ID"], [["SA1", "SP1"], ["SA2", "SP1"]])
+    _write(root, "libraries", ["LIBRARY_ID", "SAMPLEID"], [["L1", "SA1"], ["L2", "SA2"]])
     with pytest.raises(ManifestSetError, match="do not resolve"):
         load_manifest_set(root)
 
@@ -166,9 +170,9 @@ def test_manifest_contract_rejects_cross_sample_and_noncontiguous_inputs(tmp_pat
 def test_manifest_contract_requires_exact_source_bundle(
     tmp_path: Path, rows: list[list[str]], message: str
 ) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     _write(
-        root / "sequencing_inputs.tsv",
+        root, "sequencing_inputs",
         [
             "SEQUENCING_INPUT_UID",
             "LIBRARY_ID",
@@ -181,7 +185,7 @@ def test_manifest_contract_requires_exact_source_bundle(
         rows,
     )
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"]],
     )
@@ -191,9 +195,9 @@ def test_manifest_contract_requires_exact_source_bundle(
 
 @pytest.mark.parametrize("blank", ["", "na", "none", "null", "NA", "NoNe", "NULL"])
 def test_source_bundle_primary_uses_dayoa_blank_sentinels(tmp_path: Path, blank: str) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     _write(
-        root / "sequencing_inputs.tsv",
+        root, "sequencing_inputs",
         [
             "SEQUENCING_INPUT_UID",
             "LIBRARY_ID",
@@ -205,7 +209,7 @@ def test_source_bundle_primary_uses_dayoa_blank_sentinels(tmp_path: Path, blank:
         [["I1", "L1", "sr", "single_fastq", "/data/real.fastq.gz", blank]],
     )
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"]],
     )
@@ -217,9 +221,9 @@ def test_source_bundle_primary_uses_dayoa_blank_sentinels(tmp_path: Path, blank:
 
 @pytest.mark.parametrize("blank", ["", "na", "none", "null", "NA", "NoNe", "NULL"])
 def test_source_bundle_secondary_uses_dayoa_blank_sentinels(tmp_path: Path, blank: str) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     _write(
-        root / "sequencing_inputs.tsv",
+        root, "sequencing_inputs",
         [
             "SEQUENCING_INPUT_UID",
             "LIBRARY_ID",
@@ -231,7 +235,7 @@ def test_source_bundle_secondary_uses_dayoa_blank_sentinels(tmp_path: Path, blan
         [["I1", "L1", "sr", "single_fastq", "/data/real_R1.fastq.gz", blank]],
     )
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"]],
     )
@@ -240,9 +244,9 @@ def test_source_bundle_secondary_uses_dayoa_blank_sentinels(tmp_path: Path, blan
 
 
 def test_source_bundle_valid_secondary_path_requires_paired_layout(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     _write(
-        root / "sequencing_inputs.tsv",
+        root, "sequencing_inputs",
         [
             "SEQUENCING_INPUT_UID",
             "LIBRARY_ID",
@@ -263,7 +267,7 @@ def test_source_bundle_valid_secondary_path_requires_paired_layout(tmp_path: Pat
         ],
     )
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"]],
     )
@@ -272,18 +276,18 @@ def test_source_bundle_valid_secondary_path_requires_paired_layout(tmp_path: Pat
 
 
 def test_manifest_contract_requires_join_role_to_match_input_modality(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "lr", "1"], ["AU1", "I2", "lr", "2"]],
     )
     with pytest.raises(ManifestSetError, match="ROLE must equal"):
         load_manifest_set(root)
 
-    root = six_manifests(tmp_path / "order")
+    root = analysis_inputs(tmp_path / "order")
     _write(
-        root / "analysis_unit_inputs.tsv",
+        root, "analysis_unit_inputs",
         ["ANALYSIS_UNIT_UID", "SEQUENCING_INPUT_UID", "ROLE", "INPUT_ORDINAL"],
         [["AU1", "I1", "sr", "1"], ["AU1", "I2", "lr", "3"]],
     )
@@ -292,7 +296,7 @@ def test_manifest_contract_requires_join_role_to_match_input_modality(tmp_path: 
 
 
 def test_offline_plan_apply_and_replay_are_hash_bound(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     receipt = tmp_path / "owner.json"
     receipt.write_text(
         json.dumps(
@@ -314,23 +318,23 @@ def test_offline_plan_apply_and_replay_are_hash_bound(tmp_path: Path) -> None:
     with pytest.raises(IdentityReceiptError, match="conflicts"):
         plan(root, identity_receipt=receipt)
 
-    _write(root / "specimens.tsv", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", ""]])
+    _write(root, "specimens", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", ""]])
     payload = plan(root, identity_receipt=receipt)
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(payload), encoding="utf-8")
     applied = apply(root, plan_path=plan_path, output_dir=tmp_path / "out")
     assert applied["updates_applied"] == 1
-    assert load_manifest_set(tmp_path / "out").rows["specimens.tsv"][0]["SPECIMEN_EUID"] == "OWNER-SP-1"
-    assert status(tmp_path / "out")["network_accessed"] is False
-    assert evidence(tmp_path / "out")["provider_neutral"] is True
+    assert load_manifest_set(tmp_path / "out" / INPUTS_FILENAME).rows["specimens.tsv"][0]["SPECIMEN_EUID"] == "OWNER-SP-1"
+    assert status(tmp_path / "out" / INPUTS_FILENAME)["network_accessed"] is False
+    assert evidence(tmp_path / "out" / INPUTS_FILENAME)["provider_neutral"] is True
 
-    (root / "specimens.tsv").write_text("SPECIMEN_ID\tSPECIMEN_EUID\nSP1\tCHANGED\n", encoding="utf-8")
+    _write(root, "specimens", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", "CHANGED"]])
     with pytest.raises(IdentityReceiptError, match="source hashes"):
         apply(root, plan_path=plan_path, output_dir=tmp_path / "out2")
 
 
 def test_identity_receipt_rejects_test_euid_and_unsafe_fields(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     for update, message in (
         (
             {
@@ -361,7 +365,7 @@ def test_identity_receipt_rejects_test_euid_and_unsafe_fields(tmp_path: Path) ->
 
 
 def test_apply_requires_empty_destination_and_valid_plan_hash(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     payload = plan(root)
     payload["network_accessed"] = True
     plan_path = tmp_path / "plan.json"
@@ -388,7 +392,7 @@ def test_apply_requires_empty_destination_and_valid_plan_hash(tmp_path: Path) ->
 def test_identity_json_requires_readable_object(
     tmp_path: Path, payload: str, message: str
 ) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     receipt = tmp_path / "receipt.json"
     receipt.write_text(payload, encoding="utf-8")
     with pytest.raises(IdentityReceiptError, match=message):
@@ -448,7 +452,7 @@ def test_identity_json_requires_readable_object(
 def test_identity_receipt_shape_errors(
     tmp_path: Path, receipt_payload: dict[str, object], message: str
 ) -> None:
-    root = six_manifests(tmp_path / "m")
+    root = analysis_inputs(tmp_path / "m")
     receipt = tmp_path / "receipt.json"
     receipt.write_text(json.dumps(receipt_payload), encoding="utf-8")
     with pytest.raises(IdentityReceiptError, match=message):
@@ -456,8 +460,8 @@ def test_identity_receipt_shape_errors(
 
 
 def test_identity_receipt_rejects_duplicate_update_and_wrong_plan_schema(tmp_path: Path) -> None:
-    root = six_manifests(tmp_path / "m")
-    _write(root / "specimens.tsv", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", ""]])
+    root = analysis_inputs(tmp_path / "m")
+    _write(root, "specimens", ["SPECIMEN_ID", "SPECIMEN_EUID"], [["SP1", ""]])
     update = {
         "manifest": "specimens.tsv",
         "key_value": "SP1",

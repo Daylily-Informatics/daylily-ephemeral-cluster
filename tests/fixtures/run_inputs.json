@@ -1,0 +1,30 @@
+{
+  "schema_version": "dayoa.analysis_inputs.v1",
+  "kind": "run_qc",
+  "runs": [
+    {
+      "RUNID": "example-run",
+      "PLATFORM": "ONT",
+      "RUN_DIR": "/data/example-run",
+      "SOURCE_S3_URI": "",
+      "SAMPLE_SHEET": "",
+      "BASECALLING_STATE": "",
+      "RUN_STATUS": "",
+      "OUTPUT_ROOT": "results/runs/example-run",
+      "REGION": "",
+      "PROFILE": ""
+    }
+  ],
+  "sources": [],
+  "specimens": [],
+  "samples": [],
+  "libraries": [],
+  "sequencing_inputs": [],
+  "analysis_units": [],
+  "analysis_unit_inputs": [],
+  "settings": {
+    "recipe_generation": "prodv3",
+    "genome_build": "hg38"
+  },
+  "provenance": {}
+}
