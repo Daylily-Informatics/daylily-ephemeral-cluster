@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import random
 import re
 import subprocess
 import zlib
@@ -637,7 +638,7 @@ class TestWriteRemoteText:
     ):
         mock_run_shell.return_value = MagicMock()
         monkeypatch.setattr(ssm_module.uuid, "uuid4", lambda: SimpleNamespace(hex="fixed"))
-        content = "large remote text\n" * 12_000
+        content = random.Random(4).randbytes(128_000).hex()
 
         write_remote_text(
             "i-abc123",
@@ -648,7 +649,7 @@ class TestWriteRemoteText:
         )
 
         script = mock_run_shell.call_args.args[2]
-        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(zlib.compress(content.encode("utf-8"))).decode("ascii")
         assert len(script.encode("utf-8")) > ssm_module.MAX_RUN_COMMAND_PAYLOAD_BYTES
         assert "DAYLILY_REMOTE_B64" not in script
         assert "export " not in script

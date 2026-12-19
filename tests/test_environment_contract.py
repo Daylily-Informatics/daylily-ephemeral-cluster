@@ -21,7 +21,7 @@ ACTIVE_ENV_FILES = [
     INIT_DAYEC,
     PAYLOAD_INIT_DAYEC,
     REPO_ROOT / "README.md",
-    REPO_ROOT / "README.md.bland",
+    REPO_ROOT / "CONTRIBUTING.md",
     REPO_ROOT / "docs" / "DAY_EC_ENVIRONMENT.md",
     REPO_ROOT / "docs" / "aws_setup.md",
     REPO_ROOT / "docs" / "cli_reference.md",
@@ -31,7 +31,7 @@ ACTIVE_ENV_FILES = [
     REPO_ROOT / "docs" / "pip_install.md",
     REPO_ROOT / "docs" / "quickest_start.md",
     REPO_ROOT / "docs" / "testing_and_debugging.md",
-    REPO_ROOT / "docs" / "ultra_rapid_start.md",
+    REPO_ROOT / "docs" / "sequencing_input_contract.md",
 ]
 
 RETIRED_MINER_PATTERNS = (
@@ -185,7 +185,7 @@ def test_legacy_day_env_surfaces_are_not_active() -> None:
     )
 
 
-def test_retired_day_env_assets_are_documented_only() -> None:
+def test_retired_day_env_assets_are_excluded_from_the_distribution() -> None:
     assert not (REPO_ROOT / "config" / "day" / "daycli.yaml").exists()
     assert not (REPO_ROOT / "config" / "day" / "day.yaml").exists()
     assert not (REPO_ROOT / "config" / "day" / "day_env_installer.sh").exists()
@@ -206,9 +206,9 @@ def test_retired_day_env_assets_are_documented_only() -> None:
         REPO_ROOT / "daylily_ec" / "resources" / "payload" / "config" / "day" / "conda_base.yaml"
     ).exists()
 
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day.yaml").is_file()
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day_env_installer.sh").is_file()
-    assert (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "conda_base.yaml").is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day.yaml").is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "day_env_installer.sh").is_file()
+    assert not (REPO_ROOT / "docs" / "archive" / "legacy-dayoa-env" / "conda_base.yaml").is_file()
     assert not (REPO_ROOT / "bin" / "legacy").exists()
     assert not (REPO_ROOT / "daylily_ec" / "resources" / "payload" / "quarantine").exists()
 

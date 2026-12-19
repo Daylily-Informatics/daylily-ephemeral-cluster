@@ -290,14 +290,14 @@ def test_shm_queues_cover_active_intel_and_dragen_templates() -> None:
             resource = queue["ComputeResources"][0]
             assert resource["Name"] == resource_name
             assert resource["Instances"]
-            assert resource["MaxCount"] == max_count
+            assert resource["MaxCount"] == (12 if relative_path == DRAGEN_TEMPLATE_RELPATH else max_count)
         if relative_path == DRAGEN_TEMPLATE_RELPATH:
             for queue_name in expected:
                 queue = queues_by_name[queue_name]
                 assert queue["Image"]["CustomAmi"] == "${REGSUB_DRAGEN_PCLUSTER_AMI}"
                 action = queue["CustomActions"]["OnNodeConfigured"]
                 assert action["Script"].endswith("/post_install_rhel8_dragen.sh")
-                assert action["Args"][-2:] == ["fsx", "cpu"]
+                assert action["Args"][-3:] == ["fsx", "cpu", "mirror-v1"]
 
 
 def test_sentieon_single_does_not_define_general_shm_queues() -> None:
@@ -553,6 +553,9 @@ def test_dragen_template_is_packaged_with_explicit_mixed_node_roles() -> None:
         "i192shm",
         "i384shm",
         "i192nvme",
+        "i96nvme",
+        "i128nvme",
+        "i384nvme",
     ]
     assert queues[0]["CapacityType"] == "SPOT"
     assert queues[1]["CapacityType"] == "ONDEMAND"
@@ -561,12 +564,16 @@ def test_dragen_template_is_packaged_with_explicit_mixed_node_roles() -> None:
         resource = queue["ComputeResources"][0]
         assert resource["Instances"] == [{"InstanceType": "f2.6xlarge"}]
         assert resource["MinCount"] == 0
-        assert resource["MaxCount"] == 1
+        assert resource["MaxCount"] == 12
         assert "SchedulableMemory" not in resource
         assert resource["Efa"]["Enabled"] is False
     assert "SpotPrice" not in queues[1]["ComputeResources"][0]
     for queue in queues[2:]:
         action = queue["CustomActions"]["OnNodeConfigured"]
+        if queue["Name"].endswith("nvme"):
+            action, verify = action["Sequence"]
+            assert verify["Script"].endswith("/prepare_rhel8_cpu_nvme.sh")
+            assert verify["Args"][-1] == queue["Name"]
         assert action["Script"].endswith("/post_install_rhel8_dragen.sh")
         assert action["Args"][-2:] == ["cpu", "mirror-v1"]
         assert queue["ComputeResources"][0]["Efa"]["Enabled"] is False
@@ -580,16 +587,11 @@ def test_dragen_template_is_packaged_with_explicit_mixed_node_roles() -> None:
     )
 
 
-def test_rhel_and_legacy_dragen_templates_expose_explicit_ondemand_partition() -> None:
+def test_rhel_templates_expose_explicit_ondemand_partition() -> None:
     template_paths = sorted(
         (REPO_ROOT / "config/day_cluster/rhel").glob("*/*/prod_cluster_rhel_*.yaml")
-    ) + [
-        REPO_ROOT / "config/day_cluster/prod_cluster_dragen_native_ami_rhel8.yaml",
-        REPO_ROOT / "config/day_cluster/prod_cluster_dragen_native_ami_rhel8_nofsx.yaml",
-        REPO_ROOT / "config/day_cluster/prod_cluster_dragen_pcluster_image_rhel8.yaml",
-        REPO_ROOT / "config/day_cluster/prod_cluster_dragen_pcluster_image_rhel8_nofsx.yaml",
-    ]
-
+    )
+    assert len(template_paths) == 4
     for path in template_paths:
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
         queues = payload["Scheduling"]["SlurmQueues"]
@@ -631,10 +633,8 @@ def test_post_install_s3_executable_install_is_not_sha256_pinned() -> None:
 def test_post_install_templates_pass_spot_warn_threshold_argument() -> None:
     template_paths = (
         *INTEL_CLUSTER_TEMPLATES,
-        "config/day_cluster/prod_cluster_dragen_native_ami_rhel8.yaml",
-        "config/day_cluster/prod_cluster_dragen_native_ami_rhel8_nofsx.yaml",
-        "config/day_cluster/prod_cluster_dragen_pcluster_image_rhel8.yaml",
-        "config/day_cluster/prod_cluster_dragen_pcluster_image_rhel8_nofsx.yaml",
+        *(path.relative_to(REPO_ROOT) for family in ("rhel", "dragen", "sentieon-single")
+          for path in (REPO_ROOT / "config/day_cluster" / family).glob("*/*/prod_cluster_*.yaml")),
     )
     for relative_path in template_paths:
         text = (REPO_ROOT / relative_path).read_text(encoding="utf-8")

@@ -201,11 +201,11 @@ def _make_role_discovery_s3_client(
 
 def _role_values() -> dict[str, str]:
     return {
-        ROLE_SEQUENCING: "s3://example-sequencing/basecalls/",
+        ROLE_SEQUENCING: "s3://example-sequencing-data/basecalls/",
         ROLE_REFERENCE: "s3://dayoa-reference/references/",
         ROLE_CONTROL_DATA: "s3://dayoa-control/control/",
-        ROLE_STAGING: "s3://example-sequencing/staged_external_data/",
-        ROLE_EXPORT_DESTINATION: "s3://example-sequencing/derived/",
+        ROLE_STAGING: "s3://example-sequencing-data/staged_external_data/",
+        ROLE_EXPORT_DESTINATION: "s3://example-sequencing-data/derived/",
     }
 
 
@@ -449,18 +449,18 @@ class TestListRoleCandidateUris:
         client = _make_role_discovery_s3_client(
             buckets=[
                 "example-staging",
-                "example-sequencing",
+                "example-sequencing-data",
                 "unrelated-bucket",
             ],
             locations={
                 "example-staging": "us-west-2",
-                "example-sequencing": "us-west-2",
+                "example-sequencing-data": "us-west-2",
                 "unrelated-bucket": "us-west-2",
             },
             existing_prefixes={
                 ("example-staging", "staged_external_data/"),
-                ("example-sequencing", "data/staged_sample_data/"),
-                ("example-sequencing", "staged_external_data/"),
+                ("example-sequencing-data", "data/staged_sample_data/"),
+                ("example-sequencing-data", "staged_external_data/"),
             },
         )
         ctx = MagicMock(region="us-west-2")
@@ -469,24 +469,24 @@ class TestListRoleCandidateUris:
         result = list_role_candidate_uris(ctx, role=ROLE_STAGING)
 
         assert result == [
-            "s3://example-sequencing/staged_external_data/",
+            "s3://example-sequencing-data/staged_external_data/",
         ]
 
     def test_export_destination_candidates_require_sequencing_data_derived(self):
         client = _make_role_discovery_s3_client(
             buckets=[
                 "daylily-dayoa-analysis-results-usw2",
-                "example-sequencing",
+                "example-sequencing-data",
                 "other-sequencing-data",
             ],
             locations={
                 "daylily-dayoa-analysis-results-usw2": "us-west-2",
-                "example-sequencing": "us-west-2",
+                "example-sequencing-data": "us-west-2",
                 "other-sequencing-data": "us-west-2",
             },
             existing_prefixes={
                 ("daylily-dayoa-analysis-results-usw2", "derived/"),
-                ("example-sequencing", "derived/"),
+                ("example-sequencing-data", "derived/"),
             },
         )
         ctx = MagicMock(region="us-west-2")
@@ -494,7 +494,7 @@ class TestListRoleCandidateUris:
 
         result = list_role_candidate_uris(ctx, role=ROLE_EXPORT_DESTINATION)
 
-        assert result == ["s3://example-sequencing/derived/"]
+        assert result == ["s3://example-sequencing-data/derived/"]
 
     def test_unsupported_role_fails(self):
         ctx = MagicMock(region="us-west-2")
@@ -545,12 +545,12 @@ class TestExplicitRoleUris:
 
         ok, details = verify_s3_roles(_role_values(), profile="prof", region="us-west-2")
 
-        assert ok is True
+        assert ok is True, details
         assert details["roles"][ROLE_REFERENCE]["uri"] == "s3://dayoa-reference/references/"
         assert details["buckets"] == [
             "dayoa-control",
             "dayoa-reference",
-            "example-sequencing",
+            "example-sequencing-data",
         ]
         assert client.get_object.call_args_list[0].kwargs == {
             "Bucket": "dayoa-reference",
@@ -576,7 +576,7 @@ class TestExplicitRoleUris:
         client = _make_reference_s3_client()
         mock_client_factory.return_value = client
         values = _role_values()
-        values[ROLE_STAGING] = "s3://example-sequencing/staging/"
+        values[ROLE_STAGING] = "s3://example-sequencing-data/staging/"
 
         ok, details = verify_s3_roles(values, profile="prof", region="us-west-2")
 
@@ -607,7 +607,7 @@ class TestExplicitRoleUris:
 
         ok, details = verify_s3_roles(_role_values(), profile="prof", region="us-west-2")
 
-        assert ok is True
+        assert ok is True, details
         assert details["issues"] == []
         client.put_object.assert_not_called()
         client.delete_object.assert_not_called()
@@ -704,7 +704,7 @@ class TestMakeS3BucketPreflightStep:
                 "buckets": [
                     "dayoa-control",
                     "dayoa-reference",
-                    "example-sequencing",
+                    "example-sequencing-data",
                 ],
                 "issues": [],
             },

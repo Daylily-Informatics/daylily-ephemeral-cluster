@@ -33,9 +33,9 @@ OBSERVED_AT = "2026-07-22T12:34:56Z"
 
 @pytest.mark.parametrize("remote_user", ["root", "auto", "ec2-user; id"])
 def test_inspection_builders_reject_unsupported_accounts(remote_user):
-    with pytest.raises(HeadnodeObservabilityError, match="supported non-root user"):
+    with pytest.raises(HeadnodeObservabilityError, match="explicit supported remote user"):
         build_fsx_usage_script(remote_user=remote_user)
-    with pytest.raises(HeadnodeObservabilityError, match="supported non-root user"):
+    with pytest.raises(HeadnodeObservabilityError, match="explicit supported remote user"):
         build_analysis_discovery_script("direct", remote_user=remote_user)
 
 

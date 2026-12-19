@@ -139,6 +139,11 @@ def _patch_headnode_config_check(monkeypatch, *, configured: bool = True):
             ),
         )
 
+    def fake_activity(row, *, profile, region):
+        row.update(slurm_job_count=2, controller_count=1, controllers_running=True,
+                   controllers_observed_at="2026-04-21T07:28:00Z", slurm_observed_at="2026-04-21T07:28:00Z")
+
+    monkeypatch.setattr(cli_module, "_cluster_activity_status", fake_activity)
     monkeypatch.setattr(ssm_module, "run_shell", fake_run_shell)
     return scripts
 
@@ -270,6 +275,8 @@ class TestClusterInfoTable:
         assert data["clusters"][0]["headnode_launched_at"] == "2026-04-21T07:23:41.000Z"
         assert data["clusters"][0]["ip"] == "1.2.3.4"
         assert data["clusters"][0]["instance_id"] == "i-alpha"
+        assert data["clusters"][0]["slurm_job_count"] == 2
+        assert data["clusters"][0]["controller_count"] == 1
         assert data["clusters"][0]["headnode_configured"] is True
         assert data["clusters"][0]["headnode_configured_text"] == "YES"
         assert "details" not in data["clusters"][0]

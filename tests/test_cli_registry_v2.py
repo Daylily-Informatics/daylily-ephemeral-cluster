@@ -27,6 +27,7 @@ from daylily_ec.aws.ssm import (
 )
 from daylily_ec.cli import app, spec
 from daylily_ec.headnode import SQUEUE_FORMAT
+from daylily_ec.resources import DRAGEN_TEMPLATE_RELPATH
 from daylily_ec.state.models import StateRecord
 
 runner = CliRunner()
@@ -34,6 +35,60 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 EXPECTED_COMMANDS = {
+    ("admission", "regional", "inspect"),
+    ("admission", "regional", "reconcile-deleted"),
+    ("aws", "budget", "create"),
+    ("aws", "budget", "status"),
+    ("billing-cache", "initialize"),
+    ("billing-cache", "status"),
+    ("catalog", "alternatives"),
+    ("catalog", "prepare-inputs"),
+    ("cluster", "exclude-instance-types"),
+    ("cluster", "repair-linked-fsx-tags"),
+    ("cluster", "update-queues"),
+    ("cluster", "wait-sequencing-inputs"),
+    ("cost-centers", "health"),
+    ("cost-centers", "inspect-active"),
+    ("cost-reporting", "ensure-inventory"),
+    ("cost-reporting", "produce"),
+    ("cost-reporting", "source-metadata"),
+    ("cost-reporting", "sources"),
+    ("exports", "changes"),
+    ("exports", "history"),
+    ("exports", "prepare"),
+    ("exports", "reconcile-directory-metadata"),
+    ("exports", "recover-failed-claim"),
+    ("exports", "snapshot-analysis-results"),
+    ("exports", "status"),
+    ("fsx", "clients"),
+    ("fsx", "describe"),
+    ("fsx", "diagnose"),
+    ("fsx", "expand"),
+    ("fsx", "health"),
+    ("fsx", "history"),
+    ("fsx", "network"),
+    ("fsx", "node-health", "disable"),
+    ("fsx", "node-health", "enable"),
+    ("fsx", "node-health", "plan"),
+    ("fsx", "node-health", "retry-shared"),
+    ("fsx", "node-health", "status"),
+    ("fsx", "profiling", "inspect"),
+    ("fsx", "profiling", "plan"),
+    ("fsx", "stats"),
+    ("mounts", "admission"),
+    ("mounts", "release-staging-cache"),
+    ("slurm-accounting", "health"),
+    ("slurm-accounting", "jobs"),
+    ("slurm-accounting", "privatelink", "reconcile"),
+    ("slurm-accounting", "resize"),
+    ("state", "finalize-accounting"),
+    ("tests", "results-cache-release"),
+    ("workflow", "reconcile-failed-attempt"),
+    ("workflow", "reconcile-launch"),
+    ("workflow", "release-cache"),
+    ("workflow", "repair-cost-context"),
+    ("workflow", "results-drain"),
+    ("workflow", "results-resume"),
     ("version",),
     ("info",),
     ("cockpit",),
@@ -168,7 +223,7 @@ EXPECTED_COMMANDS = {
     ("analysis", "visit"),
     ("analysis", "status"),
     ("analysis", "snapshot-artifacts"),
-    ("analysis", "snapshot-manifests"),
+    ("analysis", "snapshot-inputs"),
     ("analysis", "guard"),
     ("command", "sample-stats"),
     ("analysis", "lock", "status"),
@@ -512,7 +567,7 @@ def test_cli_registry_exposes_v2_command_tree_and_policies() -> None:
     analysis_visit_cmd = registry.get_command(("analysis", "visit"))
     analysis_status_cmd = registry.get_command(("analysis", "status"))
     analysis_snapshot_artifacts_cmd = registry.get_command(("analysis", "snapshot-artifacts"))
-    analysis_snapshot_manifests_cmd = registry.get_command(("analysis", "snapshot-manifests"))
+    analysis_snapshot_inputs_cmd = registry.get_command(("analysis", "snapshot-inputs"))
     analysis_guard_cmd = registry.get_command(("analysis", "guard"))
     command_sample_stats_cmd = registry.get_command(("command", "sample-stats"))
     analysis_lock_status_cmd = registry.get_command(("analysis", "lock", "status"))
@@ -572,7 +627,7 @@ def test_cli_registry_exposes_v2_command_tree_and_policies() -> None:
 
     assert exports_inspect_cmd is not None
     assert exports_inspect_cmd.policy.supports_json is True
-    assert exports_inspect_cmd.policy.mutates_state is False
+    assert exports_inspect_cmd.policy.mutates_state is True
     assert exports_inspect_cmd.policy.long_running is False
 
     assert exports_preflight_cmd is not None
@@ -842,10 +897,10 @@ def test_cli_registry_exposes_v2_command_tree_and_policies() -> None:
     assert analysis_snapshot_artifacts_cmd.policy.mutates_state is True
     assert analysis_snapshot_artifacts_cmd.policy.long_running is True
 
-    assert analysis_snapshot_manifests_cmd is not None
-    assert analysis_snapshot_manifests_cmd.policy.supports_json is True
-    assert analysis_snapshot_manifests_cmd.policy.mutates_state is True
-    assert analysis_snapshot_manifests_cmd.policy.long_running is True
+    assert analysis_snapshot_inputs_cmd is not None
+    assert analysis_snapshot_inputs_cmd.policy.supports_json is True
+    assert analysis_snapshot_inputs_cmd.policy.mutates_state is True
+    assert analysis_snapshot_inputs_cmd.policy.long_running is True
 
     assert analysis_guard_cmd is not None
     assert analysis_guard_cmd.policy.mutates_state is True
@@ -1269,6 +1324,14 @@ def test_create_command_passes_workflow_options(monkeypatch, tmp_path) -> None:
         "profile": "dev",
         "config_path": str(config_path),
         "sequencing_data_s3_uri": None,
+        "allow_nonempty_analysis_results_prefix": False,
+        "analysis_results_sync_mode": None,
+        "acknowledge_fsx_node_replacement": False,
+        "fsx_node_health_mode": "observe",
+        "controller_source_ref": None,
+        "controller_source_commit": None,
+        "heartbeat": "on",
+        "existing_cost_center_sha256": "",
         "cluster_type": "rhel",
         "pass_on_warn": True,
         "debug": True,
@@ -2074,6 +2137,8 @@ def test_preflight_command_passes_workflow_options(monkeypatch, tmp_path) -> Non
         "profile": "dev",
         "config_path": str(config_path),
         "sequencing_data_s3_uri": None,
+        "allow_nonempty_analysis_results_prefix": False,
+        "analysis_results_sync_mode": None,
         "pass_on_warn": True,
         "debug": True,
         "non_interactive": True,
@@ -2287,7 +2352,7 @@ def test_pricing_snapshot_command_passes_collection_options(monkeypatch) -> None
 
     calls: dict[str, object] = {}
     _activate_dayec_runtime(monkeypatch)
-    config_path = REPO_ROOT / "config/day_cluster/prod_cluster_dragen_native_ami_rhel8.yaml"
+    config_path = REPO_ROOT / DRAGEN_TEMPLATE_RELPATH
 
     def fake_collect_pricing_snapshot(**kwargs):
         calls["kwargs"] = kwargs
@@ -2339,7 +2404,7 @@ def test_pricing_snapshot_table_view_renders_ascii_table(monkeypatch) -> None:
     payload = {
         "captured_at": "2026-07-16T11:36:05Z",
         "cluster_config_path": str(
-            REPO_ROOT / "config/day_cluster/prod_cluster_dragen_native_ami_rhel8.yaml"
+            REPO_ROOT / DRAGEN_TEMPLATE_RELPATH
         ),
         "regions": ["us-west-2"],
         "partitions": ["dragen"],
@@ -3072,7 +3137,9 @@ def test_headnode_connect_starts_session(monkeypatch) -> None:
         profile: str | None = None,
         as_user: str = "auto",
         replace_process: bool = False,
+        session_document_name: str,
     ) -> int:
+        calls["session_document"] = session_document_name
         calls["start_session"] = (instance_id, region, profile, as_user, replace_process)
         return 17
 
@@ -3098,6 +3165,7 @@ def test_headnode_connect_starts_session(monkeypatch) -> None:
     )
 
     assert result.exit_code == 17
+    assert calls["session_document"] == "SSM-SessionManagerRunShell"
     assert calls["start_session"] == ("i-abc123", "us-west-2", "dev", "ubuntu", True)
 
 
@@ -3471,6 +3539,8 @@ def test_headnode_configure_uses_workflow_configure(monkeypatch, tmp_path) -> No
             "us-west-2",
             "--cluster",
             "cluster-a",
+            "--sequencing-data-s3-uri",
+            "s3://example-sequencing-data/basecalls/",
             "--repo-overrides",
             str(override_file),
             "--dyec-deploy-key-secret-arn",
@@ -3480,9 +3550,11 @@ def test_headnode_configure_uses_workflow_configure(monkeypatch, tmp_path) -> No
         ],
     )
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert calls["configure"] == {
-        "sequencing_data_s3_uri": "",
+        "sequencing_data_s3_uri": "s3://example-sequencing-data/basecalls/",
+        "analysis_results_binding": None,
+        "dyec_repo_commit": "",
         "cluster_name": "cluster-a",
         "dyec_deploy_key_region": "us-west-2",
         "dyec_deploy_key_secret_arn": "arn:aws:secretsmanager:us-west-2:123456789012:secret:dyec-key",
@@ -3546,6 +3618,8 @@ def test_headnode_configure_dragen_uses_ec2_user(monkeypatch, tmp_path) -> None:
             "us-west-2",
             "--cluster",
             "dragen-cluster",
+            "--sequencing-data-s3-uri",
+            "s3://example-sequencing-data/basecalls/",
             "--repo-overrides",
             str(override_file),
             "--dyec-deploy-key-secret-arn",
@@ -3555,9 +3629,11 @@ def test_headnode_configure_dragen_uses_ec2_user(monkeypatch, tmp_path) -> None:
         ],
     )
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert calls["configure"] == {
-        "sequencing_data_s3_uri": "",
+        "sequencing_data_s3_uri": "s3://example-sequencing-data/basecalls/",
+        "analysis_results_binding": None,
+        "dyec_repo_commit": "",
         "cluster_name": "dragen-cluster",
         "dyec_deploy_key_region": "us-west-2",
         "dyec_deploy_key_secret_arn": "arn:aws:secretsmanager:us-west-2:123456789012:secret:dyec-key",
@@ -3576,73 +3652,15 @@ def test_headnode_configure_dragen_uses_ec2_user(monkeypatch, tmp_path) -> None:
     }
 
 
-def test_samples_stage_calls_python_staging_entrypoint(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
+@pytest.mark.parametrize("command, guidance", [("stage", "prepare-inputs"), ("run", "launch --inputs-json")])
+def test_retired_samples_interfaces_report_json_replacement(monkeypatch, command, guidance):
     _activate_dayec_runtime(monkeypatch)
-    samples = tmp_path / "analysis_samples.tsv"
-    samples.write_text("SAMPLE_ID\ns1\n", encoding="utf-8")
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["argv"] = argv
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "stage",
-            str(samples),
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-            "--config-dir",
-            str(tmp_path / "cfg"),
-            "--stage-target",
-            "/fsx/staging/staged_external_sequencing_data",
-            "--run-metric-staging",
-            "RUN1:ILMN:/tmp/run1.fofn",
-            "--run-metric-staging",
-            "RUN2:ONT:/tmp/run2.fofn",
-            "--profile",
-            "dev",
-            "--region",
-            "us-west-2",
-            "--debug",
-            "--precheck-only",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert calls["argv"] == [
-        str(samples),
-        "--manifest-contract",
-        "dayoa12",
-        "--reference-s3-uri",
-        "s3://reference-bucket",
-        "--control-data-s3-uri",
-        "s3://control-data-bucket",
-        "--stage-s3-uri",
-        "s3://stage-bucket",
-        "--stage-target",
-        "/fsx/staging/staged_external_sequencing_data",
-        "--run-metric-staging",
-        "RUN1:ILMN:/tmp/run1.fofn",
-        "--run-metric-staging",
-        "RUN2:ONT:/tmp/run2.fofn",
-        "--config-dir",
-        str(tmp_path / "cfg"),
-        "--profile",
-        "dev",
-        "--region",
-        "us-west-2",
-        "--debug",
-        "--precheck-only",
-    ]
+    result = runner.invoke(app, ["samples", command])
+    assert result.exit_code == 2
+    message = cli_text(result)
+    assert "has been removed" in message
+    assert guidance in message
+    assert "controller_analysis_units_inputs.json" in message
 
 
 def test_samples_stage_help_does_not_advertise_generated_cram_index_flags() -> None:
@@ -3701,11 +3719,29 @@ def test_samples_materialize_cg_slim_records_headnode_pair_evidence(monkeypatch,
         return SsmCommandResult("cmd-1", instance_id, "Success", 0, stdout, "")
 
     monkeypatch.setattr(ssm_module, "run_shell", fake_run_shell)
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "examples/staging/complete_genomics_solo_slim_mounted_reference_v1"
-        / "analysis_samples_manifest.tsv"
-    )
+    from daylily_ec.complete_genomics_manifest import SLIM_MOUNTED_REFERENCE_CONTRACT_VERSION
+
+    source = tmp_path / "inputs.json"
+    mappings = [
+        {"source_s3_uri": path.replace("/fsx/references/", "s3://example-reference/"),
+         "workflow_path": path} for path in expected_paths
+    ]
+    # Reuse the reserved test identity from the former CG fixture.
+    source.write_text(json.dumps({
+        "schema_version": "dayoa.analysis_inputs.v1", "kind": "analysis",
+        "runs": [], "sources": [], "settings": {"genome_build": "hg38"},
+        "provenance": {"staging_receipt": {"state": "materialization_required",
+            "contract_version": SLIM_MOUNTED_REFERENCE_CONTRACT_VERSION, "mappings": mappings}},
+        "specimens": [{"SPECIMEN_ID": "specimen-1", "SUBJECT_EUID": "fixture_subject", "SPECIMEN_EUID": "Z-HG003"}],
+        "samples": [{"SAMPLEID": "sample-1", "SPECIMEN_ID": "specimen-1", "SAMPLE_EUID": "Z-HG003"}],
+        "libraries": [{"LIBRARY_ID": "library-1", "SAMPLEID": "sample-1", "LIBRARY_EUID": "Z-HG003"}],
+        "sequencing_inputs": [{"SEQUENCING_INPUT_UID": "input-1", "LIBRARY_ID": "library-1",
+            "MODALITY": "sr", "LAYOUT": "paired_fastq", "ILMN_R1_PATH": expected_paths[0],
+            "ILMN_R2_PATH": expected_paths[1], "SEQ_VENDOR": "CG", "SEQ_PLATFORM": "CG"}],
+        "analysis_units": [{"ANALYSIS_UNIT_UID": "analysis-unit-1", "SAMPLEID": "sample-1"}],
+        "analysis_unit_inputs": [{"ANALYSIS_UNIT_UID": "analysis-unit-1", "SEQUENCING_INPUT_UID": "input-1",
+            "ROLE": "sr", "INPUT_ORDINAL": "1"}],
+    }))
     output_dir = tmp_path / "cg-slim"
 
     result = runner.invoke(
@@ -3714,7 +3750,7 @@ def test_samples_materialize_cg_slim_records_headnode_pair_evidence(monkeypatch,
             "--json",
             "samples",
             "materialize-cg-slim",
-            "--source-manifest",
+            "--inputs-json",
             str(source),
             "--output-dir",
             str(output_dir),
@@ -3735,7 +3771,8 @@ def test_samples_materialize_cg_slim_records_headnode_pair_evidence(monkeypatch,
 
     assert result.exit_code == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
-    assert payload["manifest_dir"] == str(output_dir)
+    assert payload["inputs_json"] == str(output_dir / "controller_analysis_units_inputs.json")
+    assert payload["source_inputs_json"] == str(source)
     assert payload["staging_receipt"]["state"] == "materialized"
     assert payload["staging_receipt"]["materialization"]["copy_performed"] is False
     assert (output_dir / "identity_validation_receipt.json").is_file()
@@ -3747,413 +3784,38 @@ def test_samples_materialize_cg_slim_records_headnode_pair_evidence(monkeypatch,
     assert kwargs["comment"] == "Verify mounted Complete Genomics slim inputs"
 
 
-def _write_complete_genomics_manifest(path) -> None:
-    path.write_text(
-        "\t".join(
-            [
-                "RUN_ID",
-                "SAMPLE_ID",
-                "EXPERIMENTID",
-                "SAMPLE_TYPE",
-                "LIB_PREP",
-                "SEQ_VENDOR",
-                "SEQ_PLATFORM",
-                "LANE",
-                "SEQBC_ID",
-                "CG_R1_FQ",
-                "CG_R2_FQ",
-            ]
-        )
-        + "\n"
-        + "\t".join(
-            [
-                "CGT7P",
-                "HG003",
-                "T7PLUS",
-                "blood",
-                "PCR-FREE",
-                "CG",
-                "DNBSEQ",
-                "0",
-                "D0",
-                "s3://bucket/HG003_R1.fastq.gz",
-                "s3://bucket/HG003_R2.fastq.gz",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-
 @pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_retired_catalog_command_before_staging(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
+@pytest.mark.parametrize("command,entity", [
+    ("complete_genomics_cg_snv_concordance", ["--executing-entity", "operator"]),
+    ("complete_genomics_cg_snv_concordance", []),
+    ("missing", []),
+    ("retired-command", []),
+])
+def test_catalog_rejects_absent_commands_before_staging(monkeypatch, command, entity):
     _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    config_dir = tmp_path / "cfg"
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text(
-        (
-            Path(__file__).resolve().parents[1] / "config" / "daylily_pipeline_command_catalog.yaml"
-        ).read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    _write_complete_genomics_manifest(manifest)
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["stage_argv"] = argv
-        print("Remote staging completed successfully.")
-        print(
-            "Remote FSx stage directory: /fsx/staging/staged_external_sequencing_data/remote_stage_20260425T000000Z"
-        )
-        return 0
-
-    def fake_launch(argv: list[str]) -> int:
-        calls["launch_argv"] = argv
-        print("__DAYLILY_SESSION__=cg-session")
-        print("__DAYLILY_RUN_DIR__=/home/ubuntu/daylily-runs/cg-session")
-        print("__DAYLILY_REPO_PATH__=/fsx/analysis_results/johnm/cg-run/daylily-omics-analysis")
-        print(f"__DAYLILY_DY_COMMAND__={argv[argv.index('--dy-command') + 1]}")
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-    monkeypatch.setattr(cli_module, "_invoke_workflow_launch", fake_launch)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--catalog-config",
-            str(catalog),
-            "--command-id",
-            "complete_genomics_cg_snv_concordance",
-            "--analysis-id",
-            "cg-run",
-            "--executing-entity",
-            "johnm",
-            "--profile",
-            "dev",
-            "--region",
-            "us-west-2",
-            "--cluster",
-            "cluster-a",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-            "--config-dir",
-            str(config_dir),
-            "--run-metric-staging",
-            "CGT7P:CG:/tmp/cgt7p.fofn",
-            "--project",
-            "project-alpha",
-            "--cost-center",
-            "bjuice",
-            "--pass-on-budget-exceeded",
-            "--session-name",
-            "cg-session",
-            "--dry-run",
-        ],
-    )
-
+    import daylily_ec.scripts.daylily_run_omics_analysis_headnode as launch
+    monkeypatch.setattr(launch, "main", lambda *_: pytest.fail("unexpected launch"))
+    result = runner.invoke(app, ["catalog", "launch", command, "--dyec-version",
+        versioning.get_release_version(), "--profile", "dev", "--region", "us-west-2",
+        "--cluster", "cluster-a", "--analysis-id", "analysis", *entity])
     assert result.exit_code != 0
-    assert calls == {}
-    assert "Unknown analysis command: complete_genomics_cg_snv_concordance" in result.output
+    assert f"Command {command!r} is not eligible for DYEC build" in cli_text(result), result.output
 
 
-def test_samples_run_requires_analysis_identity(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("extra, reason", [
+    ([], "analysis-id"),
+    (["--analysis-id", "run-1", "--export-trigger", "on-success"], "does not embed export"),
+    (["--analysis-id", "run-1", "--export-destination-s3-uri", "s3://bucket/derived/"], "does not embed export"),
+])
+def test_json_launch_rejects_missing_identity_or_embedded_exports(monkeypatch, extra, reason):
+    import daylily_ec.scripts.daylily_run_omics_analysis_headnode as launch
     _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    _write_complete_genomics_manifest(manifest)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--command-id",
-            "complete_genomics_cg_snv_concordance",
-            "--profile",
-            "dev",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-        ],
-    )
-
+    monkeypatch.setattr(launch, "main", lambda *_: pytest.fail("unexpected launch"))
+    result = runner.invoke(app, ["workflow", "launch", "--profile", "dev", "--region", "us-west-2",
+        "--cluster", "cluster-a", "--inputs-json", str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
+        "--git-tag", "24.0.0", *extra])
     assert result.exit_code != 0
-    assert "analysis-id" in cli_text(result)
-
-
-@pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_retired_catalog_command_without_default_entity(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
-    _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    config_dir = tmp_path / "cfg"
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text(
-        (
-            Path(__file__).resolve().parents[1] / "config" / "daylily_pipeline_command_catalog.yaml"
-        ).read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    _write_complete_genomics_manifest(manifest)
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["stage_argv"] = argv
-        print("Remote staging completed successfully.")
-        print(
-            "Remote FSx stage directory: /fsx/staging/staged_external_sequencing_data/remote_stage_20260425T000000Z"
-        )
-        return 0
-
-    def fake_launch(argv: list[str]) -> int:
-        calls["launch_argv"] = argv
-        print("__DAYLILY_SESSION__=cg-session")
-        print("__DAYLILY_RUN_DIR__=/home/ubuntu/daylily-runs/cg-session")
-        print("__DAYLILY_REPO_PATH__=/fsx/analysis_results/cluster-a/cg-run/daylily-omics-analysis")
-        print(f"__DAYLILY_DY_COMMAND__={argv[argv.index('--dy-command') + 1]}")
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-    monkeypatch.setattr(cli_module, "_invoke_workflow_launch", fake_launch)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--catalog-config",
-            str(catalog),
-            "--command-id",
-            "complete_genomics_cg_snv_concordance",
-            "--analysis-id",
-            "cg-run",
-            "--profile",
-            "dev",
-            "--region",
-            "us-west-2",
-            "--cluster",
-            "cluster-a",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-            "--config-dir",
-            str(config_dir),
-            "--dry-run",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert calls == {}
-    assert "Unknown analysis command: complete_genomics_cg_snv_concordance" in result.output
-
-
-@pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_export_policy_before_staging(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
-    _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    _write_complete_genomics_manifest(manifest)
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["stage_argv"] = argv
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--command-id",
-            "complete_genomics_kitchensink_multiqc",
-            "--analysis-id",
-            "cg-run",
-            "--executing-entity",
-            "johnm",
-            "--profile",
-            "dev",
-            "--cluster",
-            "cluster-a",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-            "--export-destination-s3-uri",
-            "s3://bucket/derived/johnm/cg-run/",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "does not embed export" in result.output
-    assert "stage_argv" not in calls
-
-
-@pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_embedded_export_before_staging(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
-    _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    config_dir = tmp_path / "cfg"
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text(
-        (
-            Path(__file__).resolve().parents[1] / "config" / "daylily_pipeline_command_catalog.yaml"
-        ).read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    _write_complete_genomics_manifest(manifest)
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["stage_argv"] = argv
-        print("Remote staging completed successfully.")
-        print(
-            "Remote FSx stage directory: /fsx/staging/staged_external_sequencing_data/remote_stage_20260425T000000Z"
-        )
-        return 0
-
-    def fake_launch(argv: list[str]) -> int:
-        calls["launch_argv"] = argv
-        print("__DAYLILY_SESSION__=cg-session")
-        print("__DAYLILY_RUN_DIR__=/home/ubuntu/daylily-runs/cg-session")
-        print("__DAYLILY_REPO_PATH__=/fsx/analysis_results/johnm/cg-run/daylily-omics-analysis")
-        print(f"__DAYLILY_DY_COMMAND__={argv[argv.index('--dy-command') + 1]}")
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-    monkeypatch.setattr(cli_module, "_invoke_workflow_launch", fake_launch)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--catalog-config",
-            str(catalog),
-            "--command-id",
-            "complete_genomics_kitchensink_multiqc",
-            "--analysis-id",
-            "cg-run",
-            "--executing-entity",
-            "johnm",
-            "--profile",
-            "dev",
-            "--region",
-            "us-west-2",
-            "--cluster",
-            "cluster-a",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-            "--config-dir",
-            str(config_dir),
-            "--export-destination-s3-uri",
-            "s3://bucket/derived/",
-            "--export-trigger",
-            "on-success",
-            "--dry-run",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "does not embed export" in result.output
-    assert not calls
-
-
-@pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_unknown_command(monkeypatch, tmp_path) -> None:
-    _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    _write_complete_genomics_manifest(manifest)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--command-id",
-            "missing",
-            "--analysis-id",
-            "cg-run",
-            "--executing-entity",
-            "johnm",
-            "--profile",
-            "dev",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "Unknown analysis command: missing" in result.output
-
-
-@pytest.mark.usefixtures("catalog_release")
-def test_samples_run_rejects_retired_catalog_command(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
-    _activate_dayec_runtime(monkeypatch)
-    manifest = tmp_path / "analysis_samples.tsv"
-    _write_complete_genomics_manifest(manifest)
-
-    def fake_stage(argv: list[str]) -> int:
-        calls["stage_argv"] = argv
-        return 0
-
-    monkeypatch.setattr(cli_module, "_invoke_stage_samples", fake_stage)
-
-    result = runner.invoke(
-        app,
-        [
-            "samples",
-            "run",
-            str(manifest),
-            "--command-id",
-            "retired-command",
-            "--analysis-id",
-            "cg-run",
-            "--executing-entity",
-            "johnm",
-            "--profile",
-            "dev",
-            "--reference-s3-uri",
-            "s3://reference-bucket",
-            "--control-data-s3-uri",
-            "s3://control-data-bucket",
-            "--stage-s3-uri",
-            "s3://stage-bucket",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "Unknown analysis command: retired-command" in result.output
-    assert "stage_argv" not in calls
+    assert reason in cli_text(result), result.output
 
 
 @pytest.mark.usefixtures("catalog_release")
@@ -4218,8 +3880,8 @@ def test_workflow_launch_calls_python_launch_entrypoint(monkeypatch) -> None:
             "us-west-2",
             "--cluster",
             "cluster-a",
-            "--stage-dir",
-            "/fsx/stage/run-1",
+            "--inputs-json",
+            str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
             "--analysis-id",
             "run-1",
             "--executing-entity",
@@ -4227,7 +3889,7 @@ def test_workflow_launch_calls_python_launch_entrypoint(monkeypatch) -> None:
             "--git-tag",
             "release-1",
             "--input-contract",
-            "sample_manifest_v12",
+            "analysis_inputs_json",
             "--project",
             "cluster-a",
             "--cost-center",
@@ -4236,8 +3898,8 @@ def test_workflow_launch_calls_python_launch_entrypoint(monkeypatch) -> None:
             "--session-name",
             "sess-1",
             "--replace-existing-analysis-dir",
-            "--sv-callers",
-            "tiddit",
+            "--target",
+            "produce_ont_run_qc",
             "--produce-rulegraph",
             "false",
             "--produce-filegraph",
@@ -4257,8 +3919,8 @@ def test_workflow_launch_calls_python_launch_entrypoint(monkeypatch) -> None:
     assert "dev" in argv
     assert "--cluster" in argv
     assert "cluster-a" in argv
-    assert "--stage-dir" in argv
-    assert "/fsx/stage/run-1" in argv
+    assert argv[argv.index("--inputs-json") + 1] == str(Path(__file__).parent / "fixtures" / "run_inputs.json")
+    assert "--stage-dir" not in argv
     assert "--analysis-id" in argv
     assert "run-1" in argv
     assert "--executing-entity" in argv
@@ -4278,8 +3940,7 @@ def test_workflow_launch_calls_python_launch_entrypoint(monkeypatch) -> None:
     assert "--export-trigger" not in argv
     assert "--delete-on-export-success" not in argv
     assert "--replace-existing-analysis-dir" in argv
-    assert "--sv-callers" in argv
-    assert "tiddit" in argv
+    assert argv[argv.index("--target") + 1] == "produce_ont_run_qc"
     assert "--produce-analysis-artifact-manifest" not in argv
     assert argv[argv.index("--produce-rulegraph") + 1] == "false"
     assert argv[argv.index("--produce-filegraph") + 1] == "true"
@@ -4318,6 +3979,8 @@ def test_workflow_launch_rejects_embedded_export(monkeypatch) -> None:
             "release-1",
             "--input-contract",
             "none",
+            "--genome",
+            "hg38",
             "--no-input-staging",
             "--executing-entity",
             "johnm",
@@ -4354,6 +4017,8 @@ def test_workflow_launch_rejects_invalid_producer_boolean(monkeypatch) -> None:
             "release-1",
             "--input-contract",
             "none",
+            "--genome",
+            "hg38",
             "--no-input-staging",
             "--executing-entity",
             "johnm",
@@ -4380,8 +4045,8 @@ def test_workflow_launch_rejects_removed_provider_options(monkeypatch) -> None:
             "us-west-2",
             "--cluster",
             "cluster-a",
-            "--stage-dir",
-            "/fsx/stage/run-1",
+            "--inputs-json",
+            str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
             "--analysis-id",
             "run-1",
             "--executing-entity",
@@ -4430,6 +4095,8 @@ def test_workflow_launch_defaults_executing_entity_to_cluster(monkeypatch) -> No
             "release-1",
             "--input-contract",
             "none",
+            "--genome",
+            "hg38",
             "--no-input-staging",
         ],
     )
@@ -4439,13 +4106,12 @@ def test_workflow_launch_defaults_executing_entity_to_cluster(monkeypatch) -> No
     assert argv[argv.index("--executing-entity") + 1] == "cluster-a"
 
 
-def test_workflow_launch_forwards_run_context_file(monkeypatch, tmp_path) -> None:
+def test_workflow_launch_forwards_run_inputs_json(monkeypatch, tmp_path) -> None:
     import daylily_ec.scripts.daylily_run_omics_analysis_headnode as launch_module
 
     calls: dict[str, object] = {}
     _activate_dayec_runtime(monkeypatch)
-    run_context = tmp_path / "runs.tsv"
-    run_context.write_text("RUNID\tPLATFORM\nRUN-1\tILMN\n", encoding="utf-8")
+    run_context = Path(__file__).parent / "fixtures" / "run_inputs.json"
 
     def fake_launch(argv: list[str]) -> int:
         calls["argv"] = argv
@@ -4464,14 +4130,14 @@ def test_workflow_launch_forwards_run_context_file(monkeypatch, tmp_path) -> Non
             "us-west-2",
             "--cluster",
             "cluster-a",
-            "--run-context-file",
+            "--inputs-json",
             str(run_context),
             "--analysis-id",
             "run-1",
             "--git-tag",
             "release-1",
             "--input-contract",
-            "run_context",
+            "analysis_inputs_json",
             "--executing-entity",
             "johnm",
         ],
@@ -4479,7 +4145,7 @@ def test_workflow_launch_forwards_run_context_file(monkeypatch, tmp_path) -> Non
 
     assert result.exit_code == 0
     argv = calls["argv"]
-    assert "--run-context-file" in argv
+    assert "--inputs-json" in argv
     assert str(run_context) in argv
     assert "--stage-dir" not in argv
 
@@ -4517,9 +4183,10 @@ def test_workflow_launch_forwards_no_input_utility_flags(monkeypatch) -> None:
             "johnm",
             "--dy-command",
             "source dyoainit; dy-a local hg38; dy-r -p -k -j 1 help",
+            "--genome",
+            "hg38",
             "--no-input-staging",
             "--no-default-activation",
-            "--bootstrap-test-config",
         ],
     )
 
@@ -4527,7 +4194,7 @@ def test_workflow_launch_forwards_no_input_utility_flags(monkeypatch) -> None:
     argv = calls["argv"]
     assert "--no-input-staging" in argv
     assert "--no-default-activation" in argv
-    assert "--bootstrap-test-config" in argv
+    assert "--bootstrap-test-config" not in argv
     assert "--stage-dir" not in argv
     assert "--run-context-file" not in argv
 
@@ -4546,8 +4213,8 @@ def test_workflow_launch_requires_analysis_identity(monkeypatch) -> None:
             "us-west-2",
             "--cluster",
             "cluster-a",
-            "--stage-dir",
-            "/fsx/stage/run-1",
+            "--inputs-json",
+            str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
         ],
     )
 
@@ -4578,14 +4245,14 @@ def test_workflow_launch_rejects_unsafe_analysis_id_before_entrypoint(monkeypatc
             "us-west-2",
             "--cluster",
             "cluster-a",
-            "--stage-dir",
-            "/fsx/stage/run-1",
+            "--inputs-json",
+            str(Path(__file__).parent / "fixtures" / "run_inputs.json"),
             "--analysis-id",
             "../bad",
             "--git-tag",
             "release-1",
             "--input-contract",
-            "sample_manifest_v12",
+            "analysis_inputs_json",
             "--executing-entity",
             "johnm",
         ],
@@ -5781,17 +5448,18 @@ def test_state_list_and_show_are_json_capable(monkeypatch, tmp_path) -> None:
     assert show_payload["run_id"] == "20260102020202"
 
 
-def test_bjuice_v2_multi_au_manifest_cli_requires_direct_coverage_contract() -> None:
-    options = command_options(app, "catalog", "config-bjuice-v2-hg002-multi-au")
-    assert {"--direct-ilmn-coverage-x", "--direct-ilmn-coverage-evidence", "--retarget-plan-json"} <= options.keys()
-    assert not any("euid" in flag for flag in options)
+@pytest.mark.parametrize("command", ["config-bjuice-v2-hg002-multi-au", "config-bjuice-crosswalk-run"])
+def test_retired_manifest_commands_are_unavailable(command):
+    result = runner.invoke(app, ["analysis", command, "--help"])
+    assert result.exit_code == 2
+    assert "No such command" in cli_text(result)
+    assert command not in {item.path[-1] for item in normalize_cli(app).commands}
 
 
-def test_bjuice_crosswalk_run_manifest_cli_requires_explicit_attachment_and_mounts() -> None:
-    options = command_options(app, "catalog", "config-bjuice-crosswalk-run")
-    required = {"--attachment", "--internal-crosswalk", "--source-inventory"}
-    assert required <= options.keys()
-    assert all(options[flag].required for flag in required)
+def test_catalog_preparation_requires_explicit_json_input():
+    options = command_options(app, "catalog", "prepare-inputs")
+    assert options["--inputs-json"].required
+    assert "--source-manifest" not in options
 
 
 def test_accounting_attach_requires_explicit_source_config():

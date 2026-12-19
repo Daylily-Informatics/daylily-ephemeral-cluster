@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import json
+import lzma
 import os
 import re
 import shlex
@@ -70,43 +71,25 @@ def build_remote_probe_command(arguments: Sequence[str]) -> str:
 
     from daylily_ec.workflow_postrun import read_only_source
 
-    source = Path(__file__).read_bytes()
-    execution_status_source = Path(__file__).with_name("execution_status.py").read_bytes()
-    continuation_source = Path(__file__).with_name("workflow_continuation.py").read_bytes()
-    reconciliation_source = Path(__file__).with_name("workflow_reconciliation.py").read_bytes()
-    postrun_source = read_only_source().encode("utf-8")
-    encoded = base64.b64encode(zlib.compress(source, level=9)).decode("ascii")
-    execution_status_encoded = base64.b64encode(
-        zlib.compress(execution_status_source, level=9)
-    ).decode("ascii")
-    continuation_encoded = base64.b64encode(zlib.compress(continuation_source, level=9)).decode("ascii")
-    reconciliation_encoded = base64.b64encode(zlib.compress(reconciliation_source, level=9)).decode("ascii")
-    postrun_encoded = base64.b64encode(zlib.compress(postrun_source, level=9)).decode("ascii")
+    # A single dictionary across the five modules keeps the entire command
+    # within the head node transport limit. Python source cannot contain NUL.
+    sources = [
+        Path(__file__).with_name(name).read_bytes()
+        for name in ("execution_status.py", "workflow_continuation.py", "workflow_reconciliation.py")
+    ]
+    sources.extend([read_only_source().encode("utf-8"), Path(__file__).read_bytes()])
+    encoded = base64.b64encode(lzma.compress(b"\0".join(sources))).decode("ascii")
     bootstrap = (
-        "import base64,sys,types,zlib;"
+        "import base64,lzma,sys,types;"
+        f"sources=lzma.decompress(base64.b64decode({encoded!r})).split(bytes([0]));"
         "package=sys.modules.setdefault('daylily_ec',types.ModuleType('daylily_ec'));"
-        "package.__path__=getattr(package,'__path__',[]);"
-        "dependency=types.ModuleType('daylily_ec.execution_status');"
-        "exec(compile(zlib.decompress(base64.b64decode("
-        + repr(execution_status_encoded)
-        + ")), '<dyec-execution-status>', 'exec'), dependency.__dict__);"
-        "sys.modules['daylily_ec.execution_status']=dependency;"
-        "continuation=types.ModuleType('daylily_ec.workflow_continuation');"
-        "exec(compile(zlib.decompress(base64.b64decode("
-        + repr(continuation_encoded)
-        + ")), '<dyec-workflow-continuation>', 'exec'), continuation.__dict__);"
-        "sys.modules['daylily_ec.workflow_continuation']=continuation;"
-        "reconciliation=types.ModuleType('daylily_ec.workflow_reconciliation');"
-        "exec(compile(zlib.decompress(base64.b64decode("
-        + repr(reconciliation_encoded)
-        + ")), '<dyec-workflow-reconciliation>', 'exec'), reconciliation.__dict__);"
-        "sys.modules['daylily_ec.workflow_reconciliation']=reconciliation;"
-        "postrun=types.ModuleType('daylily_ec.workflow_postrun');"
-        "exec(compile(zlib.decompress(base64.b64decode(" + repr(postrun_encoded) + ")),"
-        "'<dyec-workflow-postrun>', 'exec'), postrun.__dict__);"
-        "sys.modules['daylily_ec.workflow_postrun']=postrun;"
-        "exec(compile(zlib.decompress(base64.b64decode(" + repr(encoded) + ")),"
-        "'<dyec-workflow-observability>','exec'))"
+        "package.__path__=getattr(package,'__path__',[]);\n"
+        "for name,source in zip(('execution_status','workflow_continuation',"
+        "'workflow_reconciliation','workflow_postrun'),sources[:-1]):\n"
+        "    module=types.ModuleType('daylily_ec.'+name)\n"
+        "    sys.modules[module.__name__]=module\n"
+        "    exec(compile(source,'<dyec-'+name+'>','exec'),module.__dict__)\n"
+        "exec(compile(sources[-1],'<dyec-workflow-observability>','exec'))"
     )
     return shlex.join(["python3", "-c", bootstrap, *arguments])
 

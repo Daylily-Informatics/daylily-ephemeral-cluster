@@ -158,39 +158,28 @@ def test_slim_status_records_visit_and_does_not_claim_empty_queue_success(
     assert "Progress: 10/20 (50%)" in render_analysis_status(payload)
 
 
-def test_status_reads_and_validates_exact_dayoa13_six_manifest_set(
+def test_status_reads_the_controller_json_and_validates_all_six_collections(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = _root(tmp_path)
     config = root / "daylily-omics-analysis" / "config"
     config.mkdir(parents=True)
-    (config / "specimens.tsv").write_text(
-        "SPECIMEN_ID\tSPECIMEN_EUID\nspecimen-1\t\n",
-        encoding="utf-8",
-    )
-    (config / "samples.tsv").write_text(
-        "SAMPLEID\tSAMPLE_EUID\tSPECIMEN_ID\nsample-1\tfixture-sample-owned-1\tspecimen-1\n",
-        encoding="utf-8",
-    )
-    (config / "libraries.tsv").write_text(
-        "LIBRARY_ID\tLIBRARY_EUID\tSAMPLEID\nlibrary-1\t\tsample-1\n",
-        encoding="utf-8",
-    )
-    (config / "sequencing_inputs.tsv").write_text(
-        "SEQUENCING_INPUT_UID\tLIBRARY_ID\tMODALITY\tLAYOUT\tILMN_R1_PATH\tILMN_R2_PATH\n"
-        "input-1\tlibrary-1\tsr\tpaired_fastq\t/data/r1.fastq.gz\t/data/r2.fastq.gz\n",
-        encoding="utf-8",
-    )
-    (config / "analysis_units.tsv").write_text(
-        "ANALYSIS_UNIT_UID\tSAMPLEID\nanalysis-unit-1\tsample-1\n",
-        encoding="utf-8",
-    )
-    (config / "analysis_unit_inputs.tsv").write_text(
-        "ANALYSIS_UNIT_UID\tSEQUENCING_INPUT_UID\tROLE\tINPUT_ORDINAL\n"
-        "analysis-unit-1\tinput-1\tsr\t1\n",
-        encoding="utf-8",
-    )
+    path = config / "controller_analysis_units_inputs.json"
+    inputs = {
+        "schema_version": "dayoa.analysis_inputs.v1", "kind": "analysis",
+        "runs": [], "sources": [], "settings": {"genome_build": "hg38"}, "provenance": {},
+        "specimens": [{"SPECIMEN_ID": "specimen-1", "SUBJECT_EUID": "fixture_subject"}],
+        "samples": [{"SAMPLEID": "sample-1", "SPECIMEN_ID": "specimen-1"}],
+        "libraries": [{"LIBRARY_ID": "library-1", "SAMPLEID": "sample-1"}],
+        "sequencing_inputs": [{"SEQUENCING_INPUT_UID": "input-1", "LIBRARY_ID": "library-1",
+            "MODALITY": "sr", "LAYOUT": "paired_fastq", "ILMN_R1_PATH": "/data/r1.fastq.gz",
+            "ILMN_R2_PATH": "/data/r2.fastq.gz"}],
+        "analysis_units": [{"ANALYSIS_UNIT_UID": "analysis-unit-1", "SAMPLEID": "sample-1"}],
+        "analysis_unit_inputs": [{"ANALYSIS_UNIT_UID": "analysis-unit-1", "SEQUENCING_INPUT_UID": "input-1",
+            "ROLE": "sr", "INPUT_ORDINAL": "1"}],
+    }
+    path.write_text(json.dumps(inputs))
     _activate(monkeypatch)
     monkeypatch.setattr("daylily_ec.analysis_status.shutil.which", lambda _name: None)
 
@@ -198,15 +187,9 @@ def test_status_reads_and_validates_exact_dayoa13_six_manifest_set(
 
     assert payload["manifests"] == {
         "available": True,
-        "input_contract": "six_manifest",
-        "files": [
-            "specimens.tsv",
-            "samples.tsv",
-            "libraries.tsv",
-            "sequencing_inputs.tsv",
-            "analysis_units.tsv",
-            "analysis_unit_inputs.tsv",
-        ],
+        "input_contract": "analysis_inputs_json",
+        "files": ["controller_analysis_units_inputs.json"],
+        "kind": "analysis",
         "hashes": payload["manifests"]["hashes"],
         "row_counts": {
             "specimens": 1,
@@ -239,7 +222,10 @@ def test_status_reads_and_validates_exact_dayoa13_six_manifest_set(
         "ANALYSIS_UNIT_UID\tSAMPLEID\nanalysis-unit-1\tsample-1\n",
         encoding="utf-8",
     )
-    with pytest.raises(AnalysisStatusError, match="legacy manifest files are prohibited"):
+    assert collect_analysis_status(root, mode="slim", runner=_fake_runner)["manifests"] == payload["manifests"]
+    inputs["analysis_unit_inputs"][0]["SEQUENCING_INPUT_UID"] = "unknown_input"
+    path.write_text(json.dumps(inputs))
+    with pytest.raises(AnalysisStatusError, match="unknown_input"):
         collect_analysis_status(root, mode="slim", runner=_fake_runner)
 
 

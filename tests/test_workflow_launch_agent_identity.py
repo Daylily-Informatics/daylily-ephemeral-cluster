@@ -13,6 +13,7 @@ from daylily_ec import analysis_lock, cli
 from daylily_ec.aws.ssm import HeadNodeTarget
 from daylily_ec.scripts import daylily_run_omics_analysis_headnode as launch
 from daylily_ec.scripts.common import CommandError
+from tests.cli_assertions import cli_text
 from tests.test_cli_registry_v2 import _activate_dayec_runtime
 from tests.test_script_entrypoints import _controller_target_marker
 
@@ -172,7 +173,7 @@ def test_public_launch_refuses_injection_before_entrypoint(monkeypatch):
     monkeypatch.setattr(launch, "main", lambda *_: pytest.fail("invalid identity must refuse before launch"))
     result = CliRunner().invoke(cli.app, ["workflow", "launch"] + BASE + ["--input-contract", "none",
         "--no-input-staging", "--agent-id", "x; touch /tmp/injection"])
-    assert result.exit_code != 0 and "--agent-id" in result.output
+    assert result.exit_code != 0 and "--agent-id" in cli_text(result)
 
 @pytest.mark.parametrize("mode,first_rc,expected", [
     ("dry", 0, False), ("continuation", 0, True), ("continuation", 9, False),
@@ -187,7 +188,8 @@ def test_managed_results_release_follow_on(generated, monkeypatch, mode, first_r
     assert "--release-results-cache-on-success" in command_line
     start = script.index('if [[ "$controller_helper_cleanup_failed" == "0" ]]; then',
                          script.index('elif [[ "$DRY_PROOF_MODE" == "true" ]]; then'))
-    closeout = script[start:script.index('echo "[INFO] Workflow exited', start)]
+    end = "analysis_lock_acquired=0\nfi"
+    closeout = script[start:script.index(end, start) + len(end)]
     env = {**os.environ, "STATUS_MODE": "dry_run" if mode == "dry" else "live",
            "controller_helper_cleanup_failed": "0", "analysis_lock_acquired": "1",
            "workflow_status": str(first_rc), "STATUS_ATTEMPT_ID": "attempt",

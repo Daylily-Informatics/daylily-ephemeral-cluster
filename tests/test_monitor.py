@@ -424,7 +424,8 @@ class TestWaitForComputeFleet:
 
 
 class TestWaitForClusterUpdate:
-    def test_stale_create_then_update_success(self):
+    @patch("daylily_ec.aws.fsx_network.require_cluster")
+    def test_stale_create_then_update_success(self, require_network):
         status = MagicMock(side_effect=["CREATE_COMPLETE", "UPDATE_IN_PROGRESS", "UPDATE_COMPLETE"])
 
         result = wait_for_cluster_update(
@@ -436,6 +437,7 @@ class TestWaitForClusterUpdate:
             _sleep_fn=_noop_sleep,
         )
 
+        require_network.assert_called_once_with(cluster="cl", region="us-west-2", profile=None)
         assert result.success is True
         assert result.outcome == "success"
         assert result.safe_to_restore_fleet is True
@@ -530,7 +532,8 @@ class TestWaitForClusterUpdate:
         assert result.outcome == "terminal_failure"
         assert result.safe_to_restore_fleet is False
 
-    def test_profile_and_alternate_executable_forwarded(self):
+    @patch("daylily_ec.aws.fsx_network.require_cluster")
+    def test_profile_and_alternate_executable_forwarded(self, require_network):
         status = MagicMock(return_value="UPDATE_COMPLETE")
 
         result = wait_for_cluster_update(
@@ -541,6 +544,7 @@ class TestWaitForClusterUpdate:
             _status_fn=status,
         )
 
+        require_network.assert_called_once_with(cluster="cl", region="us-west-2", profile="daylily")
         assert result.success is True
         status.assert_called_once_with(
             "cl",

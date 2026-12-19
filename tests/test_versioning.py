@@ -40,7 +40,10 @@ def test_get_release_version_accepts_running_exact_release(monkeypatch):
     assert versioning.get_release_version() == "16.1.85"
 
 
-def test_get_release_version_rejects_development_version(monkeypatch):
+def test_get_release_version_rejects_development_version_in_strict_mode(monkeypatch):
+    from daylily_ec.version_policy import reset_version_policy
+    reset_version_policy()
+    monkeypatch.setenv("DYEC_STRICT_VERSION_CHECKS", "1")
     monkeypatch.setattr(versioning, "get_version", lambda: "16.1.85.dev1+gabc123")
 
     with pytest.raises(RuntimeError, match="not an exact non-v release tag"):

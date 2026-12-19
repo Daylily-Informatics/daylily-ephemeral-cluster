@@ -131,11 +131,15 @@ class TestDeleteHelpers:
         assert [item["task_id"] for item in activity["export_tasks"]] == ["task-1"]
 
 
+def _ready_cluster():
+    return MagicMock(success=True, json_body={"clusterName": "alpha", "clusterStatus": "CREATE_COMPLETE"})
+
+
 class TestDeleteWorkflow:
     @patch("daylily_ec.workflow.delete_cluster.wait_for_deletion")
     @patch("daylily_ec.workflow.delete_cluster.start_delete_cluster")
     @patch("daylily_ec.workflow.delete_cluster.find_fsx_associations")
-    @patch("daylily_ec.workflow.delete_cluster.get_cluster_status")
+    @patch("daylily_ec.workflow.delete_cluster.describe_cluster")
     @patch("daylily_ec.workflow.delete_cluster.boto3.Session")
     def test_run_delete_workflow_success(
         self,
@@ -156,7 +160,7 @@ class TestDeleteWorkflow:
         session = MagicMock()
         session.client.return_value = MagicMock()
         mock_session.return_value = session
-        mock_status.return_value = "CREATE_COMPLETE"
+        mock_status.return_value = _ready_cluster()
         mock_find_fsx.return_value = []
         mock_start_delete.return_value = MagicMock(success=True, stdout="", stderr="")
         mock_wait.return_value = MagicMock(success=True, error="", final_status=None)
@@ -171,7 +175,8 @@ class TestDeleteWorkflow:
                 return_value=([], OtherClusterFsxReferenceReport({}, {})),
             ),
         ):
-            rc = run_delete_workflow(DeleteOptions(None, None, None))
+            with patch("daylily_ec.workflow.delete_cluster._release_completed_delete_capacity", return_value={}):
+                rc = run_delete_workflow(DeleteOptions(None, None, None))
 
         assert rc == 0
         mock_start_delete.assert_called_once_with("alpha", "us-west-2", profile="prof")
@@ -185,7 +190,7 @@ class TestDeleteWorkflow:
     @patch("daylily_ec.workflow.delete_cluster.start_delete_cluster")
     @patch("daylily_ec.workflow.delete_cluster.find_active_fsx_repository_activity")
     @patch("daylily_ec.workflow.delete_cluster.find_fsx_associations")
-    @patch("daylily_ec.workflow.delete_cluster.get_cluster_status")
+    @patch("daylily_ec.workflow.delete_cluster.describe_cluster")
     @patch("daylily_ec.workflow.delete_cluster.boto3.Session")
     def test_run_delete_workflow_aborts_on_confirmation(
         self,
@@ -204,7 +209,7 @@ class TestDeleteWorkflow:
             poll_interval=0.01,
         )
         mock_session.return_value = MagicMock()
-        mock_status.return_value = "CREATE_COMPLETE"
+        mock_status.return_value = _ready_cluster()
         mock_find_fsx.return_value = ["fs-123"]
         mock_activity.return_value = {"associations": [], "export_tasks": []}
 
@@ -218,7 +223,8 @@ class TestDeleteWorkflow:
                 return_value=False,
             ),
         ):
-            rc = run_delete_workflow(DeleteOptions(None, None, None))
+            with patch("daylily_ec.workflow.delete_cluster._release_completed_delete_capacity", return_value={}):
+                rc = run_delete_workflow(DeleteOptions(None, None, None))
 
         assert rc == 1
         mock_start_delete.assert_not_called()
@@ -345,7 +351,7 @@ class TestDeleteWorkflow:
                 "daylily_ec.workflow.delete_cluster._resolve_delete_options",
                 return_value=(resolved, None),
             ),
-            patch("daylily_ec.workflow.delete_cluster.get_cluster_status", return_value="CREATE_COMPLETE"),
+            patch("daylily_ec.workflow.delete_cluster.describe_cluster", return_value=_ready_cluster()),
             patch(
                 "daylily_ec.workflow.delete_cluster._discover_delete_fsx_scope",
                 return_value=(
@@ -365,7 +371,8 @@ class TestDeleteWorkflow:
             patch("daylily_ec.workflow.delete_cluster._delete_one_attached_fsx", return_value=True) as delete_fsx,
             patch("daylily_ec.aws.fsx_persistent2.find_cluster_bound_file_systems", return_value=[]),
         ):
-            rc = run_delete_workflow(DeleteOptions(None, None, None))
+            with patch("daylily_ec.workflow.delete_cluster._release_completed_delete_capacity", return_value={}):
+                rc = run_delete_workflow(DeleteOptions(None, None, None))
 
         assert rc == 0
         delete_fsx.assert_called_once_with(session.client.return_value, "fs-exclusive")
@@ -395,8 +402,8 @@ class TestDeleteWorkflow:
                 return_value=(resolved, None),
             ),
             patch(
-                "daylily_ec.workflow.delete_cluster.get_cluster_status",
-                return_value="CREATE_COMPLETE",
+                "daylily_ec.workflow.delete_cluster.describe_cluster",
+                return_value=_ready_cluster(),
             ),
             patch(
                 "daylily_ec.workflow.delete_cluster._discover_delete_fsx_scope",
@@ -424,11 +431,13 @@ class TestDeleteWorkflow:
             patch("daylily_ec.workflow.delete_cluster._delete_one_attached_fsx") as delete_fsx,
             patch("daylily_ec.aws.fsx_persistent2.find_cluster_bound_file_systems", return_value=[]),
         ):
-            rc = run_delete_workflow(DeleteOptions(None, None, None))
+            with patch("daylily_ec.workflow.delete_cluster._release_completed_delete_capacity", return_value={}):
+                rc = run_delete_workflow(DeleteOptions(None, None, None))
 
         assert rc == 0
         delete_fsx.assert_not_called()
         captured = capsys.readouterr().out
+        captured = " ".join(captured.split())
         assert "selected cluster can be deleted" in captured
         assert "Skipping delete of FSx fs-target" in captured
 

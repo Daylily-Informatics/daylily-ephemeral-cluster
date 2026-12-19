@@ -136,7 +136,7 @@ def test_corrupt_or_foreign_receipt_is_unavailable_not_a_success(check, damage):
         if damage == "hash":
             item["reason_code"] = "forged_success"
         else:
-            item["attempt_id"] = "00000000-0000-4000-8000-333333333333"
+            item["attempt_id"] = "00000000-0000-4000-8000-444444444444"
         path.write_text(json.dumps(item) + "\n")
     result = read_checks(check["repo_path"], ATTEMPT)
     assert result["available"] is False

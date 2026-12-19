@@ -83,7 +83,7 @@ class SequencingInputContract(unittest.TestCase):
             text = template.read_text()
             if "- Name: reference-data" not in text:
                 continue
-            section = re.search(r"(?ms)^SharedStorage:\n.*?(?=^[A-Za-z]|\Z)", text)[0]
+            section = re.search(r"(?ms)^SharedStorage:[^\n]*\n.*?(?=^[A-Za-z]|\Z)", text)[0]
             for key, value in results_substitutions("fixture", "bidirectional").items():
                 section = section.replace("${" + key + "}", value)
             section += "\nTags:\n- Key: aws-parallelcluster-clustername\n  Value: fixture\n"
@@ -108,7 +108,7 @@ class SequencingInputContract(unittest.TestCase):
                     self.assertNotIn("MetadataConfiguration", settings)
             checked += 1
             families.add(template.relative_to(root / "config/day_cluster").parts[0])
-        self.assertGreaterEqual(checked, 38)
+        self.assertEqual(checked, 36)
         self.assertTrue({"intel", "rhel", "dragen", "sentieon-single"} <= families)
 
     def test_all_formats_whole_root_links_and_partial_failure(self):
@@ -119,7 +119,7 @@ class SequencingInputContract(unittest.TestCase):
             names = ["a.bcl", "b.cbcl", "c.bam", "d.pod5", "e.fastq", "f.fq.gz",
                      "g.cram", "h.bai", "i.crai", "j.json", ".hidden"]
             for name in names:
-                (root / name).touch()
+                (root / name).write_bytes(b"cached")
             outside = fsx / "result.bam"
             outside.touch()
             (root / "symlink").symlink_to(outside)
@@ -156,8 +156,8 @@ class SequencingInputContract(unittest.TestCase):
                 with patch.object(cache, "MAX_BATCH_FILES", 2), patch.object(cache.subprocess, "run", side_effect=failure):
                     receipt = cache.release_run_cache(str(root))
                 self.assertFalse(receipt["ok"])
-                self.assertEqual(receipt["files_accepted"], 2)
-                self.assertEqual(receipt["unconfirmed_batch_files"], 2)
+                self.assertEqual(receipt["files_accepted"], 1)
+                self.assertEqual(receipt["unconfirmed_batch_files"], 1)
                 self.assertTrue(all((root / name).exists() for name in names))
 
     def test_pending_import_retains_receipt(self):

@@ -348,7 +348,7 @@ class TestEnsurePclusterOmicsPolicy:
         assert result.status == CheckStatus.FAIL
         assert result.details["action"] == "missing"
         iam.create_policy.assert_not_called()
-        assert "Terraform" in result.remediation
+        assert "infrastructure owner to provision the required policy" in result.remediation
 
     def test_list_failure_reports_the_missing_read(self):
         """A denied ListPolicies must not be silently reported as 'missing'.

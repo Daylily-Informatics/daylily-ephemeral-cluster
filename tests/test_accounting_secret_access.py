@@ -46,6 +46,7 @@ def scenario(monkeypatch):
     remote = Mock(return_value=SimpleNamespace(
         response_code=0, stdout="DYEC_ACCOUNTING_SECRET_ACCESS_VERIFIED\n",
     ))
+    monkeypatch.setattr(access, "resolve_remote_user", lambda *_args, **_kwargs: "ubuntu")
     monkeypatch.setattr(access, "run_shell", remote)
     return SimpleNamespace(prepared=prepared, iam=iam, remote=remote, body=body)
 

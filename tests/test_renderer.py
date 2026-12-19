@@ -52,7 +52,7 @@ def _full_subs() -> dict[str, str]:
 
 class TestConstants:
     def test_all_keys_count(self):
-        assert len(ALL_SUBSTITUTION_KEYS) == 59
+        assert len(ALL_SUBSTITUTION_KEYS) == 62
 
     def test_required_keys_subset(self):
         assert REQUIRED_KEYS.issubset(ALL_SUBSTITUTION_KEYS)
@@ -160,6 +160,9 @@ class TestAllSubstitutionKeys:
             "REGSUB_S3_EXPORT_BUCKET",
             "REGSUB_S3_REFERENCE_URI",
             "REGSUB_S3_SEQUENCING_URI",
+            "REGSUB_ANALYSIS_RESULTS_S3_URI",
+            "REGSUB_ANALYSIS_RESULTS_IMPORT_POLICY",
+            "REGSUB_ANALYSIS_RESULTS_FSX_PATH",
             "REGSUB_S3_CONTROL_DATA_URI",
             "REGSUB_S3_STAGE_URI",
             "REGSUB_FSX_SIZE",
@@ -380,7 +383,7 @@ class TestAllSubstitutionKeys:
     def test_rhel_dragen_template_renders_rhel_boot_script_with_full_arg_contract(self):
         template = (
             Path(__file__).resolve().parents[1]
-            / "config/day_cluster/prod_cluster_dragen_pcluster_image_rhel8.yaml"
+            / "config/day_cluster/rhel/us-west-2/us-west-2c/prod_cluster_rhel_us-west-2c.yaml"
         ).read_text(encoding="utf-8")
         subs = _full_subs()
         subs.update(empty_slurm_accounting_render_blocks())
@@ -411,10 +414,13 @@ class TestAllSubstitutionKeys:
                 "s3://example-reference/runtime_assets/cluster_boot_config",
                 "6.00",
                 "fsx",
+                "headnode",
+                "mirror-v1",
             ],
         }
         queue_action = payload["Scheduling"]["SlurmQueues"][0]["CustomActions"]["OnNodeConfigured"]
-        assert queue_action == headnode_action
+        assert queue_action["Script"] == headnode_action["Script"]
+        assert queue_action["Args"] == [*headnode_action["Args"][:4], "dragen", "mirror-v1"]
 
 
 # ── TestWriteInitArtifacts ───────────────────────────────────────────

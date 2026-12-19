@@ -261,11 +261,7 @@ class TestEnsureRequiredKeys:
             assert key in cfg.ephemeral_cluster.config
             t = cfg.ephemeral_cluster.config[key]
             assert t.action == "PROMPTUSER"
-            assert t.default_value == (
-                "s3://example-sequencing/basecalls/"
-                if key == "sequencing_data_s3_uri"
-                else ""
-            )
+            assert t.default_value == ("bidirectional" if key == "analysis_results_sync_mode" else "")
             assert t.set_value == ""
 
     def test_no_change_when_all_present(self):
@@ -328,7 +324,7 @@ class TestLoadConfig:
         assert ec.config["export_destination_s3_uri"].action == "PROMPTUSER"
         assert not any(key.startswith("slurm_accounting_") for key in ec.config)
         assert not any(key.startswith("slurm_accounting_") for key in ec.template_defaults)
-        assert ec.config["budget_amount"].default_value == "200"
+        assert ec.config["budget_amount"].default_value == "500"
         assert ec.config["allowed_budget_users"].default_value == "ubuntu"
         assert ec.config["global_allowed_budget_users"].default_value == "ubuntu"
         assert ec.config["pcluster_backport_manifest"].default_value == ""

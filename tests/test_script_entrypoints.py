@@ -65,7 +65,7 @@ def _assert_immutable_pinned_dayoa_controller(script: str) -> None:
     for marker in forbidden:
         assert marker not in script
     assert 'verify_pinned_dayoa_checkout "before workflow dispatch"' in script
-    assert 'verify_pinned_dayoa_checkout "after workflow return"' in script
+    assert 'status_v2 finish-controller --exit-code "$workflow_status"' in script
     assert 'git -C "$repo_path" diff --quiet --' in script
     assert 'git -C "$repo_path" diff --cached --quiet --' in script
     assert 'git -C "$repo_path" ls-files --others --exclude-standard' in script
@@ -107,7 +107,7 @@ def _assert_immutable_pinned_dayoa_controller(script: str) -> None:
     assert script.index('verify_pinned_dayoa_checkout "before workflow dispatch"') < script.index(
         'run_dy_command "$DY_COMMAND"'
     )
-    assert script.index('verify_pinned_dayoa_checkout "after workflow return"') > script.index(
+    assert script.index('status_v2 finish-controller --exit-code "$workflow_status"') > script.index(
         'run_dy_command "$DY_COMMAND"'
     )
 
@@ -227,6 +227,27 @@ class TestSshIntoHeadnodeScript:
     ):
         with pytest.raises(CommandError, match="run shell sessions as ubuntu"):
             ssh_headnode_module.main(["--profile", "dev"])
+
+
+def _run_json(tmp_path, platform, *, sheet=""):
+    request = json.loads((Path(__file__).parent / "fixtures" / "run_inputs.json").read_text())
+    request["runs"][0].update(PLATFORM=platform, SAMPLE_SHEET=sheet)
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(request), encoding="utf-8")
+    return path
+
+
+def _assert_staged_json(script, target):
+    assert "INPUT_CONTRACT=analysis_inputs_json" in script
+    assert "INPUT_STAGING_MODE=true" in script
+    assert "example-run" in script
+    assert '"$INPUTS_JSON_PAYLOAD" > config/controller_analysis_units_inputs.json' in script
+    assert '"$INPUTS_RECEIPT_PAYLOAD" > config/dyec_inputs_stage_receipt.json' in script
+    assert target in script
+    assert "--inputs-json config/controller_analysis_units_inputs.json" in script
+    assert "--run-context-file" not in script
+    assert "config/runs.tsv" not in script
+    assert "materialize_runtime_table" not in script
 
 
 class TestRunOmicsAnalysisHeadnodeScript:
@@ -526,7 +547,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
             "i-abc123",
             "us-west-2",
             profile="dev",
-            timeout=120,
+            timeout=600,
             comment="Validate DAY-EC headnode readiness before workflow launch",
             remote_user="ubuntu",
         )
@@ -565,7 +586,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
         assert 'begin-transcript' in script
         assert 'seal-transcript' in script
         assert 'run_dy_command "$DY_COMMAND" > "$transcript_partial" 2>&1' in script
-        assert 'kill -TERM "$transcript_mirror_pid"' in script
+        assert 'controller_helper_mirror_pid="$transcript_mirror_pid"' in script
+        assert 'kill -TERM "$mirror_pid"' in script
+        assert 'transcript_mirror_status="$helper_status"' in script
         assert 'wait "$transcript_pid"' not in script
         assert '--log-path "${transcript_partial%.partial}.log"' in script
         assert '--log-attribution "complete immutable dy-r attempt transcript"' in script
@@ -594,8 +617,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
         assert 'exec >> "$CONTROLLER_LOG_PATH" 2>&1' in script
         assert 'exec > >(tee -a "$CONTROLLER_LOG_PATH") 2>&1' not in script
         assert 'controller_dag_candidate="$repo_path/dags/dag.png"' in script
-        assert 'sha256sum "$controller_dag_candidate"' in script
-        assert 'stat -c %s "$controller_dag_candidate"' in script
+        assert "stat -c '%y:%s' \"$controller_dag_candidate\"" in script
+        assert '"$current" == "$baseline"' in script
+        assert '! -s "$controller_dag_candidate"' in script
         assert 'cp --no-clobber -- "$controller_dag_candidate"' in script
         assert "-name 'dag_*.png'" not in script
         assert "rulegraph" not in script[
@@ -618,7 +642,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
             in script
         )
         _assert_immutable_pinned_dayoa_controller(script)
-        assert 'repo_key = "daylily-omics-analysis"' in script
+        assert "REPO_KEY=daylily-omics-analysis" in script
         assert "DAY_CONTAINERIZED=true" in script
         assert "DY_COMMAND='DAY_CONTAINERIZED=true" in script
         assert "--default-resources" not in script
@@ -640,10 +664,10 @@ class TestRunOmicsAnalysisHeadnodeScript:
         assert 'dayec_conda_profile="$HOME/miniconda3/etc/profile.d/conda.sh"' in script
         assert "conda activate DAY-EC" in script
         assert "python3 -c 'import yaml'" in script
-        assert "ARTIFACT_RECOVERY_SHA256=" in script
-        assert "config/dyec_analysis_recovery_source.json" in script
-        assert "materialize_recovery_source" in script
-        assert "Materialized exact recovery artifacts" in script
+        assert 'inputs = load_analysis_inputs(Path("config/controller_analysis_units_inputs.json"))' in script
+        assert 'recovery = inputs.provenance.get("artifact_recovery")' in script
+        assert 'if recovery is not None:' in script
+        assert 'materialize_recovery_source(recovery, destination_analysis_root=Path.cwd().parent)' in script
         assert script.index("conda activate DAY-EC") < script.index("day-clone")
         assert "day-clone" in script
         assert '--destination "$ANALYSIS_ID"' in script
@@ -690,6 +714,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         assert "dy-a slurm hg38" in script
         assert "dy-r" in script
         assert 'local links_dir="$repo_path/config/run_dir_links"' in script
+        assert "config/dyec_inputs_stage_receipt.json" in script
         assert "if ! remove_run_dir_projection_links; then" not in script
         assert '--mode export' not in script
         assert 'automatic $EXPORT_TRIGGER export' not in script
@@ -751,6 +776,8 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--input-contract",
                 "none",
                 "--no-input-staging",
+                "--genome",
+                "hg38",
                 "--analysis-id",
                 "analysis",
                 "--executing-entity",
@@ -812,6 +839,8 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--input-contract",
                 "none",
                 "--no-input-staging",
+                "--genome",
+                "hg38",
                 "--analysis-id",
                 "analysis",
                 "--executing-entity",
@@ -855,6 +884,8 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--input-contract",
                 "none",
                 "--no-input-staging",
+                "--genome",
+                "hg38",
                 "--analysis-id",
                 "analysis",
                 "--executing-entity",
@@ -909,7 +940,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
 
         with pytest.raises(
             run_omics_module.CommandError,
-            match="requires --input-contract none",
+            match="preserved_inputs_proof_requires_pinned_locked_explicit_dry",
         ):
             run_omics_module.main(
                 [
@@ -973,7 +1004,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         return_value="us-west-2",
     )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.need_cmd")
-    def test_main_launches_run_context_workflow(
+    def test_main_launches_illumina_json_workflow(
         self,
         _mock_need_cmd,
         _mock_region,
@@ -990,11 +1021,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
         tmux_result = mock_run_shell.return_value
         mock_run_shell.side_effect = lambda *args, **kwargs: events.append("tmux") or tmux_result
-        run_context = tmp_path / "runs.tsv"
-        run_context.write_text(
-            "RUNID\tPLATFORM\tRUN_DIR\nRUN-1\tILMN\t/fsx/runs/RUN-1\n",
-            encoding="utf-8",
-        )
+        inputs = _run_json(tmp_path, "ILMN")
 
         rc = run_omics_module.main(
             [
@@ -1008,27 +1035,18 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "johnm",
                 "--session-name",
                 "run-qc",
-                "--run-context-file",
-                str(run_context),
+                "--inputs-json",
+                str(inputs),
                 "--dy-command",
-                "bin/day_run produce_illumina_run_qc --config "
-                "run_context_file=config/runs.tsv "
-                "samples_table=.test_data/data/samples.tsv "
-                "units_table=.test_data/data/units.tsv",
+                "dy-r produce_illumina_run_qc -p -k -j 1 -n",
             ]
         )
 
         assert rc == 0
         assert events == ["readiness", "tmux"]
         script = mock_run_shell.call_args.args[2]
-        assert "RUN_CONTEXT_MODE=true" in script
-        assert "RUN-1" in script
-        assert "printf '%s' \"$RUN_CONTEXT_PAYLOAD\" > config/runs.tsv" in script
-        assert 'row["RUN_DIR"] = str(link_abs) + "/"' in script
-        assert "materialize_runtime_table samples_table config/samples.tsv" in script
-        assert "materialize_runtime_table units_table config/units.tsv" in script
-        assert "[ERROR] Runtime config $key points to missing file: $source_path" in script
-        assert "run_context_file=config/runs.tsv" in script
+        _assert_staged_json(script, "produce_illumina_run_qc")
+        _assert_immutable_pinned_dayoa_controller(script)
 
     @patch(
         "daylily_ec.scripts.daylily_run_omics_analysis_headnode.run_shell",
@@ -1062,7 +1080,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         return_value="us-west-2",
     )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.need_cmd")
-    def test_main_launches_sample_config_workflow_without_stage_discovery(
+    def test_main_launches_json_workflow_without_stage_discovery(
         self,
         _mock_need_cmd,
         _mock_region,
@@ -1079,12 +1097,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         )
         tmux_result = mock_run_shell.return_value
         mock_run_shell.side_effect = lambda *args, **kwargs: events.append("tmux") or tmux_result
-        specimens_file = tmp_path / "specimens.tsv"
-        samples_file = tmp_path / "samples.tsv"
-        libraries_file = tmp_path / "libraries.tsv"
-        specimens_file.write_text("Specimen EUID\nZ-HG003\n", encoding="utf-8")
-        samples_file.write_text("Sample EUID\nZ-HG003\n", encoding="utf-8")
-        libraries_file.write_text("Library EUID\nZ-HG003\n", encoding="utf-8")
+        inputs = _run_json(tmp_path, "ONT")
 
         rc = run_omics_module.main(
             [
@@ -1093,34 +1106,27 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "--git-tag",
                 "12.0.5",
                 "--input-contract",
-                "sample_manifest_v12",
+                "analysis_inputs_json",
                 "--analysis-id",
                 "sample-config",
                 "--executing-entity",
                 "johnm",
                 "--session-name",
                 "sample-config",
-                "--specimens-file",
-                str(specimens_file),
-                "--samples-file",
-                str(samples_file),
-                "--libraries-file",
-                str(libraries_file),
+                "--inputs-json",
+                str(inputs),
                 "--dy-command",
-                "bin/day_run produce_alignstats -p -k -j 1 -n",
+                "dy-r produce_alignstats -p -k -j 1 -n",
             ]
         )
 
         assert rc == 0
         assert events == ["readiness", "tmux"]
         script = mock_run_shell.call_args.args[2]
-        assert "SAMPLE_CONFIG_MODE=true" in script
-        assert "Specimen EUID" in script
-        assert "Library EUID" in script
-        assert "printf '%s' \"$SAMPLES_PAYLOAD\" > config/samples.tsv" in script
-        assert "printf '%s' \"$SPECIMENS_PAYLOAD\" > config/specimens.tsv" in script
-        assert "printf '%s' \"$LIBRARIES_PAYLOAD\" > config/libraries.tsv" in script
-        assert "RUN_CONTEXT_MODE=false" in script
+        _assert_staged_json(script, "produce_alignstats")
+        assert "STAGE_SAMPLES" not in script
+        assert "SAMPLES_PAYLOAD" not in script
+        _assert_immutable_pinned_dayoa_controller(script)
 
     @patch(
         "daylily_ec.scripts.daylily_run_omics_analysis_headnode.run_shell",
@@ -1154,7 +1160,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         return_value="us-west-2",
     )
     @patch("daylily_ec.scripts.daylily_run_omics_analysis_headnode.need_cmd")
-    def test_main_generates_bclconvert_run_context_tables(
+    def test_main_stages_bclconvert_sheet_in_json(
         self,
         _mock_need_cmd,
         _mock_region,
@@ -1165,12 +1171,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         mock_run_shell,
         tmp_path,
     ):
-        run_context = tmp_path / "runs.tsv"
-        run_context.write_text(
-            "RUNID\tPLATFORM\tRUN_DIR\tSAMPLE_SHEET\n"
-            "RUN-1\tILMN\t/fsx/runs/RUN-1\t/fsx/runs/RUN-1/SampleSheet.csv\n",
-            encoding="utf-8",
-        )
+        inputs = _run_json(tmp_path, "ILMN", sheet="/data/example-run/SampleSheet.csv")
 
         rc = run_omics_module.main(
             [
@@ -1184,30 +1185,18 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "johnm",
                 "--session-name",
                 "bcl-run",
-                "--run-context-file",
-                str(run_context),
+                "--inputs-json",
+                str(inputs),
                 "--dy-command",
-                "bin/day_run produce_bclconvert_fastqs_and_metrics "
-                "--config run_context_file=config/runs.tsv bootstrap_bclconvert=true",
+                "dy-r produce_bclconvert_fastqs_and_metrics -p -k -j 1 -n",
             ]
         )
 
         assert rc == 0
         script = mock_run_shell.call_args.args[2]
-        assert "bclconvert_runtime_tables_requested" in script
-        assert "*produce_illumina_run_qc*|" not in script
-        assert "*produce_illumina_run_qc_and_bclconvert*" in script
-        assert "generate_bclconvert_runtime_tables" in script
-        assert "project_run_context_mounts" in script
-        assert "BCLConvert_Data" in script
-        assert "SAMPLE_SHEET" in script
-        assert 'raw_line.rstrip("\\r\\n")' in script
-        assert 'lineterminator="\\n"' in script
-        assert "units table left absent for DayOA bootstrap" in script
-        assert "units_path.unlink()" in script
-        assert "config/samples.tsv" in script
-        assert "config/units.tsv" in script
-        assert "bootstrap_bclconvert=true" in script
+        _assert_staged_json(script, "produce_bclconvert_fastqs_and_metrics")
+        assert "/data/example-run/SampleSheet.csv" in script
+        assert "generate_bclconvert_runtime_tables" not in script
         _assert_immutable_pinned_dayoa_controller(script)
 
     @patch(
@@ -1253,12 +1242,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         mock_run_shell,
         tmp_path,
     ):
-        run_context = tmp_path / "runs.tsv"
-        run_context.write_text(
-            "RUNID\tPLATFORM\tRUN_DIR\tSOURCE_S3_URI\tMETRICS_S3_URI\n"
-            "RUN-1\tULTIMA\t/fsx/runs/RUN-1\ts3://bucket/run-1/\ts3://bucket/run-1/metrics.csv\n",
-            encoding="utf-8",
-        )
+        inputs = _run_json(tmp_path, "ULTIMA")
 
         rc = run_omics_module.main(
             [
@@ -1272,15 +1256,16 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "johnm",
                 "--session-name",
                 "ultima-run",
-                "--run-context-file",
-                str(run_context),
+                "--inputs-json",
+                str(inputs),
                 "--dy-command",
-                "bin/day_run produce_ultima_run_qc --config run_context_file=config/runs.tsv",
+                "dy-r produce_ultima_run_qc -p -k -j 1 -n",
             ]
         )
 
         assert rc == 0
         script = mock_run_shell.call_args.args[2]
+        _assert_staged_json(script, "produce_ultima_run_qc")
         assert "ultima_run_qc_config_requested" not in script
         assert "append_ultima_run_qc_config" not in script
         assert "Ultima run QC METRICS_S3_URI must" not in script
@@ -1329,11 +1314,7 @@ class TestRunOmicsAnalysisHeadnodeScript:
         mock_run_shell,
         tmp_path,
     ):
-        run_context = tmp_path / "runs.tsv"
-        run_context.write_text(
-            "RUNID\tPLATFORM\tRUN_DIR\nRUN-1\tONT\t/fsx/runs/RUN-1\n",
-            encoding="utf-8",
-        )
+        inputs = _run_json(tmp_path, "ONT")
 
         rc = run_omics_module.main(
             [
@@ -1347,15 +1328,16 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "johnm",
                 "--session-name",
                 "ont-run",
-                "--run-context-file",
-                str(run_context),
+                "--inputs-json",
+                str(inputs),
                 "--dy-command",
-                "bin/day_run produce_ont_run_qc --config run_context_file=config/runs.tsv",
+                "dy-r produce_ont_run_qc -p -k -j 1 -n",
             ]
         )
 
         assert rc == 0
         script = mock_run_shell.call_args.args[2]
+        _assert_staged_json(script, "produce_ont_run_qc")
         _assert_immutable_pinned_dayoa_controller(script)
 
     @patch(
@@ -1617,7 +1599,10 @@ class TestRunOmicsAnalysisHeadnodeScript:
                 "source dyoainit; dy-a local hg38; dy-r -p -k -j 1 help",
                 "--no-input-staging",
                 "--no-default-activation",
-                "--bootstrap-test-config",
+                "--input-contract",
+                "none",
+                "--genome",
+                "hg38",
             ]
         )
 
@@ -1625,10 +1610,9 @@ class TestRunOmicsAnalysisHeadnodeScript:
         script = mock_run_shell.call_args.args[2]
         assert "INPUT_STAGING_MODE=false" in script
         assert "DEFAULT_ACTIVATION=false" in script
-        assert "BOOTSTRAP_TEST_CONFIG=true" in script
-        assert "bootstrap_test_config()" in script
-        assert "[INFO] Bootstrapped DayOA test samples and units tables." in script
-        assert 'cp "$STAGE_SAMPLES" config/samples.tsv' in script
+        assert "INPUT_CONTRACT=none" in script
+        assert "bootstrap_test_config()" not in script
+        assert "STAGE_SAMPLES" not in script
         assert "DY_COMMAND='source dyoainit; dy-a local hg38; dy-r -p -k -j 1 help" in script
         assert "--default-resources" not in script
         assert 'if [[ "$command" == source\\ dyoainit\\;* ]]; then' in script

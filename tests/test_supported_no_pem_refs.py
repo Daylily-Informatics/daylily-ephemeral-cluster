@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 SUPPORTED_DOCS = [
     REPO_ROOT / "README.md",
-    REPO_ROOT / "README.md.bland",
+    REPO_ROOT / "CONTRIBUTING.md",
     REPO_ROOT / "docs" / "DAY_EC_ENVIRONMENT.md",
     REPO_ROOT / "docs" / "aws_setup.md",
     REPO_ROOT / "docs" / "cli_reference.md",
@@ -20,7 +20,7 @@ SUPPORTED_DOCS = [
     REPO_ROOT / "docs" / "pip_install.md",
     REPO_ROOT / "docs" / "quickest_start.md",
     REPO_ROOT / "docs" / "testing_and_debugging.md",
-    REPO_ROOT / "docs" / "ultra_rapid_start.md",
+    REPO_ROOT / "docs" / "sequencing_input_contract.md",
 ]
 
 SUPPORTED_SCRIPT_ROOTS = [
